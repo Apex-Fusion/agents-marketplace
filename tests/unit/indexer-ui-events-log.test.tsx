@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 /**
- * tests/unit/indexer-ui-events-log.test.tsx — EventsLog: the rows (newest first), the type badges and the filter chips.
+ * tests/unit/indexer-ui-events-log.test.tsx — EventsLog: the rows (newest first), the type badges, the filter chips and no page scroll.
  * useSSE is mocked; each case pins the events that the hook returns.
  */
 
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, onTestFinished } from "vitest";
 import { render, cleanup, waitFor, fireEvent } from "@testing-library/react";
 
 // Module-level mock — hoisted above all imports by Vitest.
@@ -177,5 +177,24 @@ describe("EventsLog — filter chips", () => {
       // Only PostAdvert rows (2 of them)
       expect(rows.length).toBe(2);
     });
+  });
+});
+
+// ─── Page scroll ──────────────────────────────────────────────────────────────
+
+describe("EventsLog — page scroll", () => {
+  it("does not scroll the page when events arrive", async () => {
+    // scrollIntoView scrolls every scrollable ancestor, the window too.
+    const scrollIntoView = vi.spyOn(Element.prototype, "scrollIntoView");
+    onTestFinished(() => scrollIntoView.mockRestore());
+    const mock = useSSEMock as ReturnType<typeof vi.fn>;
+    mock.mockReturnValue({ events: makeEvents(3), lastSeenSlot: 1002, connected: true });
+    const { rerender } = render(<EventsLog />);
+    mock.mockReturnValue({ events: makeEvents(4), lastSeenSlot: 1003, connected: true });
+    rerender(<EventsLog />);
+    await waitFor(() => {
+      expect(document.querySelectorAll("[data-testid='event-row']").length).toBe(4);
+    });
+    expect(scrollIntoView).not.toHaveBeenCalled();
   });
 });
