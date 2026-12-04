@@ -13,6 +13,7 @@ import { PAPER2AGENT_CAPABILITY_ID, PAPER2AGENT_SUPPLIER_OVERHEAD_MS, paper2Agen
   parsePaper2AgentRequest, validatePaper2AgentOutput, type JsonObject, type Paper2AgentManifest } from "@marketplace/shared/paper2agent";
 import type { Paper2AgentConfig } from "../config.js";
 import type { SupplierState } from "../state.js";
+import { buyerGuardApplies, findAcceptableJobOfBuyer } from "../buyerGuard.js";
 import { checkSupplierKey } from "./identity.js";
 import { advertRecordProblem, identityOptions, newEscrowRefusal, receiptAgentDid, supplierIdentity,
   type SupplierIdentity } from "../identity/agent.js";
@@ -34,6 +35,8 @@ export interface ToolRuntimeDeps {
   identity?: SupplierIdentity;
   /** The drain marker (DRAIN_MARKER_PATH): while a file exists there, the runtime refuses new work. */
   drainMarkerPath: string;
+  /** Buyer key hashes exempt from the one-acceptable-job-per-buyer guard. */
+  buyerGuardExemptPkhs?: readonly string[];
 }
 
 /** The free-call reply: the validated tool output and its measured runtime. */
@@ -213,6 +216,17 @@ export class Paper2AgentRuntime {
     try {
       // Recheck after acquiring the slot, including durable duplicate protection.
       if (this.journal.hasEscrow(refText)) throw new ToolAdmissionError(409, "escrow_already_admitted");
+      // One acceptable job per buyer for legacy escrows (buyerGuard.ts), before
+      // the journal entry so the buyer can send the same escrow again. Capacity
+      // 1: the held slot keeps this check and the Claim below from racing.
+      if (buyerGuardApplies(escrow)) {
+        const blocking = await findAcceptableJobOfBuyer({
+          chain, escrowAddress: utxo.address, supplierPkh: supplierKey.pubKeyHash,
+          buyerPkh: escrow.buyer_pkh, exclude: escrowRef, nowMs: await this.now(),
+          exemptBuyerPkhs: this.deps.buyerGuardExemptPkhs,
+        });
+        if (blocking) throw new ToolAdmissionError(409, "supplier_busy");
+      }
       await verifyPackage(config, this.manifest);
       session = this.deps.sessionFactory?.(config) ?? new LocalToolSession(config);
       this.sessions.add(session);

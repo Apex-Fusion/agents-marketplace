@@ -156,3 +156,17 @@ describe("Paper2Agent runtime with a new advert", () => {
       agent_did: `did:vector:${AGENT_ID}`, supplier_pkh: supplierKey.pubKeyHash });
   });
 });
+
+describe("Paper2Agent runtime with a new advert: buyer guard", () => {
+  it("admits a new escrow while a legacy escrow of the same buyer can still be accepted", async () => {
+    const f = fixture();
+    const legacy = { ...f.escrow, state: "Submitted" as const, submitted_at: f.escrow.posted_at,
+      result_receipt_hash: "ee".repeat(32) };
+    const { agent_id: _agentId, refund: _refund, ...legacyFields } = legacy;
+    f.chain.seed({ ref: { txHash: "dd".repeat(32), index: 0 }, address: loadBlueprint().escrowScriptAddress(0),
+      lovelace: 4000000n, assets: {}, datumHex: encodeEscrowDatum(legacyFields), scriptRef: null });
+    const runtime = await f.create();
+    const job = await runtime.admit(escrowText, body);
+    await vi.waitFor(() => expect(job.status).toBe("done"), POLL);
+  });
+});

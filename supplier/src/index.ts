@@ -80,7 +80,7 @@ async function main(startHealth: typeof startDecoderHealth = startDecoderHealth)
   const paper2agent = cfg.capabilityKind === "paper2agent"
     ? await Paper2AgentRuntime.create({ chain, state, supplierKey, networkId: cfg.networkId,
       advertRef: cfg.advertRef, config: cfg.paper2agent!, agentId: cfg.agentId, identity,
-      drainMarkerPath: cfg.drainMarkerPath })
+      drainMarkerPath: cfg.drainMarkerPath, buyerGuardExemptPkhs: cfg.buyerGuardExemptPkhs })
     : undefined;
   let reseller: ResellerRuntime | undefined;
   if (cfg.reseller) {
