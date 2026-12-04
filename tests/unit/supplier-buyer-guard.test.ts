@@ -1,11 +1,12 @@
 /**
  * supplier-buyer-guard.test.ts — interim guard: one acceptable job per buyer.
  *
- * The deployed escrow validator lets a buyer Accept several Submitted escrows
- * of one supplier in one transaction and pay the supplier once. The supplier
- * therefore refuses (409 supplier_busy, escrow left Open) to Claim a buyer's
- * escrow while another escrow of that buyer and supplier key can still be
- * Accepted. See supplier/src/buyerGuard.ts.
+ * The legacy escrow validator lets a buyer Accept several Submitted escrows
+ * of one supplier in one transaction and pay the supplier once. For a legacy
+ * escrow the supplier therefore refuses (409 supplier_busy, escrow left Open)
+ * to Claim it while another legacy escrow of that buyer and supplier key can
+ * still be Accepted. New (16-field) escrows are exempt: their contract allows
+ * one script input per transaction. See supplier/src/buyerGuard.ts.
  */
 
 import { describe, it, expect, vi, afterEach } from "vitest";
@@ -15,6 +16,7 @@ import { MockChainProvider } from "../../packages/shared/src/chain/MockChainProv
 import { canonicalize } from "../../packages/shared/src/cbor/canonical.js";
 import { encodeAdvertDatum } from "../../packages/shared/src/cbor/AdvertDatum.js";
 import { decodeEscrowDatum, encodeEscrowDatum } from "../../packages/shared/src/cbor/EscrowDatum.js";
+import { encodeIdentityEscrowDatum, type IdentityEscrowDatum } from "../../packages/shared/src/cbor/IdentityEscrowDatum.js";
 import type { AdvertDatum, EscrowDatum } from "../../packages/shared/src/cbor/types.js";
 import { chatSessionPromptHash } from "../../packages/shared/src/tx/escrow/postChatEscrow.js";
 import { ACCEPT_WINDOW_MS } from "../../packages/shared/src/tx/index.js";
@@ -26,6 +28,7 @@ import { ChatSessionStore } from "../../supplier/src/chatSession.js";
 import { createApp } from "../../supplier/src/server.js";
 import {
   BUYER_GUARD_MARGIN_MS,
+  buyerGuardApplies,
   findAcceptableJobOfBuyer,
   retryAfterSeconds,
 } from "../../supplier/src/buyerGuard.js";
@@ -73,6 +76,11 @@ function seedEscrow(chain: MockChainProvider, txHash: string, d: EscrowDatum, ad
 
 function submittedAt(at: number, overrides: Partial<EscrowDatum> = {}): EscrowDatum {
   return datum({ state: "Submitted", submitted_at: at, result_receipt_hash: "e".repeat(64), ...overrides });
+}
+
+/** A new (16-field) escrow with the fixture's fields. */
+function identityEscrow(d: EscrowDatum): IdentityEscrowDatum {
+  return { ...d, agent_id: "a".repeat(64), refund: null };
 }
 
 afterEach(() => {
@@ -139,6 +147,24 @@ describe("findAcceptableJobOfBuyer", () => {
       scriptRef: null,
     });
     seedEscrow(chain, "5".repeat(64), submittedAt(POSTED_AT), "addr_test1wsomewhereelse");
+    expect(await guard(chain, POSTED_AT)).toBeNull();
+  });
+
+  it("applies to legacy escrows only", () => {
+    expect(buyerGuardApplies(datum({}))).toBe(true);
+    expect(buyerGuardApplies(identityEscrow(datum({})))).toBe(false);
+  });
+
+  it("does not count a new (16-field) escrow, which can never share an Accept", async () => {
+    const chain = new MockChainProvider();
+    chain.seed({
+      ref: { txHash: EARLIER_TX, index: 0 },
+      address: ESCROW_SCRIPT_ADDRESS,
+      lovelace: TOTAL_LOCKED,
+      assets: {},
+      datumHex: encodeIdentityEscrowDatum(identityEscrow(submittedAt(POSTED_AT))),
+      scriptRef: null,
+    });
     expect(await guard(chain, POSTED_AT)).toBeNull();
   });
 

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import express, { type Express, type Response as ExpressResponse } from "express";
-import { createServer, type Server } from "node:http";
+import express, { type Response as ExpressResponse } from "express";
+import { createServer, type RequestListener, type Server } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -99,7 +99,7 @@ async function eventually<T>(readValue: () => T | undefined, timeoutMs = 10_000)
   }
 }
 
-describe.sequential("paid one-shot concurrency", () => {
+describe("paid one-shot concurrency", { concurrent: false }, () => {
   const chain = new ControlledChain();
   const servers: Server[] = [];
   const supplierStates: SupplierState[] = [];
@@ -117,7 +117,7 @@ describe.sequential("paid one-shot concurrency", () => {
   let keyId = "";
   let supplierViews: Array<Record<string, unknown>> = [];
 
-  async function listen(serverApp: Express): Promise<string> {
+  async function listen(serverApp: RequestListener): Promise<string> {
     const server = createServer(serverApp);
     servers.push(server);
     await new Promise<void>((resolve, reject) => {
@@ -273,6 +273,8 @@ describe.sequential("paid one-shot concurrency", () => {
       ONE_SHOT_CONCURRENCY: "4",
       ONE_SHOT_MAX_OUTSTANDING: "5",
       ONE_SHOT_QUEUE_TIMEOUT_MS: "60000",
+      ONE_SHOT_POLL_INTERVAL_MS: "20",
+      WALLET_CONFIRM_POLL_INTERVAL_MS: "20",
     });
     store = new GatewayStore(directory);
     const gatewayChain = chain as unknown as GatewayDeps["chain"];
@@ -284,6 +286,7 @@ describe.sequential("paid one-shot concurrency", () => {
       masterKeyHex: config.masterKeyHex,
       max: 10,
       fetchFn: fetch,
+      confirmPollIntervalMs: config.walletConfirmPollIntervalMs,
     });
     gatewayUrl = await listen(createApp({
       config,

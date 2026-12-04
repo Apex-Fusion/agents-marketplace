@@ -30,7 +30,16 @@
 #   the image's node user). One fresh wallet per slot; see
 #   paper2agent/publisher-targets.json.example. Live mainnet slots set
 #   NETWORK_ID=1, LIVE_CHAIN=1, OGMIOS_URL, VECTOR_ZERO_TIME_MS=1756485600000,
-#   ESCROW_REF_UTXO and ADVERT_REF_UTXO (the gateway values).
+#   ESCROW_REF_UTXO and ADVERT_REF_UTXO (the gateway values). After the identity
+#   release, each slot also sets IDENTITY_POLICY_ID, IDENTITY_ESCROW_REF_UTXO,
+#   IDENTITY_ADVERT_REF_UTXO and, once registered, its AGENT_ID. The publisher
+#   registers a record for each new slot key before it posts the advert
+#   (Part 2 §9.2). A slot that registers its record also sets
+#   IDENTITY_REF_UTXO (the reference UTxO of the identity script).
+#   paper2agent/.env.publisher then also holds IDENTITY_CONTROLLER_PUB_KEY_HEX
+#   (the Foundation operator public key) and, optionally,
+#   IDENTITY_ACCOUNTABLE_PARTY. The controller signs the Register transaction
+#   offline; its private key never goes to this host.
 #
 # The production host has about 8 GiB of RAM and no swap. mem_limit keeps the
 # publisher and its supplier children from starting the global OOM killer.
@@ -72,6 +81,9 @@ services:
         bind:
           create_host_path: false
     mem_limit: 768m
+    # The decoder check of the publisher ends a shutdown that it starts after the same time as this value. The constant is
+    # DECODER_STOP_LIMIT_MS in paper2agent/src/serve.ts. The paid work runs in supplier children, so the drain can end well.
+    # Change both together.
     stop_grace_period: 17m
     healthcheck:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:8096/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]

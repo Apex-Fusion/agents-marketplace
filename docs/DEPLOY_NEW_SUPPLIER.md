@@ -51,12 +51,39 @@ OGMIOS_URL=https://ogmios.vector.mainnet.apexfusion.org
 VECTOR_ZERO_TIME_MS=1756485600000
 ESCROW_REF_UTXO=c8d84c6d67ec67a1efe5e9c6c06d53020e05d1bb96d1c55ecb1eb7d5010c4d54#0
 ADVERT_REF_UTXO=c8d84c6d67ec67a1efe5e9c6c06d53020e05d1bb96d1c55ecb1eb7d5010c4d54#1
+# Identity release (Part 2 §9.6). Published by the mainnet identity deployment:
+IDENTITY_POLICY_ID=d958b823faaa76977d0a07bd9622e87d8e2c85f6692f7f8e8db77762
+IDENTITY_ESCROW_REF_UTXO=4c2d09858dab0cc22cc77dcb99efed570d909a66e0beb512041dea91005b5e82#0
+IDENTITY_ADVERT_REF_UTXO=5efd18a1d90a6b87f1fd4b6fe93acfbe5be082260fd52be194b1088ade7c2758#0
+# The reference UTxO of the identity script. Only tx:register-record build reads it (§4.8).
+IDENTITY_REF_UTXO=3d4471222e524584180a4358e05517a243effc46d15ef62443a82aaed822de46#0
 ```
+
+During the drain (Part 2 §9.6) a supplier needs both pairs of reference
+scripts: `ESCROW_REF_UTXO` and `ADVERT_REF_UTXO` for legacy escrows and
+adverts, `IDENTITY_ESCROW_REF_UTXO` and `IDENTITY_ADVERT_REF_UTXO` for new
+ones. Nobody can claim an escrow whose payment and bonds exceed 10,000 AP3X.
+
+`VECTOR_ZERO_TIME_MS` above is the Vector mainnet system start. On testnet
+(`NETWORK_ID=0`), set the testnet system start instead (whole seconds, in
+milliseconds). `tx:register-record build` reads `VECTOR_ZERO_TIME_MS` only on
+testnet; on mainnet it uses the mainnet value that is built into the CLI.
 
 `OGMIOS_URL` above is a public endpoint; if you run your own Vector node +
 Ogmios, point at that instead. Never pin `NETWORK_ID` / `OGMIOS_URL` inside
 the compose file — they must come from the env file (prevents
 mainnet/testnet cross-wiring on re-up).
+
+The public `OGMIOS_URL` endpoint answers HTTP 500 for a few seconds now and then.
+The shared chain clients try a read-only Ogmios request again after a transient
+error: an HTTP status of 500 or higher (the Cloudflare 52x codes too) or a
+network error. A request is read-only when its JSON-RPC method is not
+`submitTransaction`. The client makes at most 3 tries and waits 300 ms, then
+1,000 ms. It does not try again after a status below 500, a JSON-RPC error, a
+malformed body, a timeout or an abort. It never tries `submitTransaction` again:
+a submit that got no clear answer may be on chain. Each retry writes one line:
+`[ogmios] retry <n>/2 method=<method> cause=<http status | error class>`. The
+line has no URL, no body and no params.
 
 ## 4. Procedure
 
@@ -255,7 +282,37 @@ Verify before going on-chain:
 Later updates are manual on this box. Follow the drain procedure in §6 before
 `git pull` and `docker compose ... up -d --build`.
 
-### 4.8 Post the advert (go-live — do this LAST)
+### 4.8 Register the agent record, then post the advert (go-live — do this LAST)
+
+After the identity release (Part 2 §9.2, §9.6), every new advert names an
+agent: the identity record of your supplier key. Register the record before
+you post the advert. The indexer lists a new advert only when the record is
+live, independent and Active, lists the supplier key with the transaction
+purpose, and lists the advert's capability id. The supplier key must also
+sign the transaction that posts the advert (`tx:post-advert` does this).
+
+1. Register one native record for the supplier key with
+   `tx:register-record` (`supplier/src/cli/register-record.ts`). It has three
+   steps:
+   - `build` writes the transaction (name, endpoint, one `--capability` for
+     each advert capability id) and signs it with the supplier key. It reads
+     `IDENTITY_POLICY_ID` and `IDENTITY_REF_UTXO` (§3), and
+     `IDENTITY_CONTROLLER_PUB_KEY_HEX` (and, if needed,
+     `IDENTITY_ACCOUNTABLE_PARTY`) from the env file. On testnet
+     (`NETWORK_ID=0`) it also reads `VECTOR_ZERO_TIME_MS` (§3).
+   - `sign` adds the controller signature on the offline machine. It reads
+     the controller private key from `SIGNER_PRIV_KEY_HEX` and needs no
+     network access. Never put `SIGNER_PRIV_KEY_HEX` into a supplier env
+     file.
+   - `submit` sends the transaction and prints `AGENT_ID=<64 hex>`.
+
+   The record lists the supplier key with the authentication and
+   transaction purposes, and it names an Accountable Party (by default the
+   controller). The deposit is 10 AP3X.
+2. Put `AGENT_ID=<64 hex>` into `supplier/.env.<name>`. `tx:post-advert`
+   reads it (or `--agent-id`), checks the record, and posts the new advert
+   at the new advert address. Without an agent id it posts a legacy advert,
+   which the marketplace lists only before the switch.
 
 The advert is the go-live flag: the moment it confirms, the indexer starts
 probing `<endpoint>/status` and buyers can lock escrows. Post it only after
@@ -305,7 +362,9 @@ requires `tx:retire-advert` (refunds the advert bond) + a fresh post-advert
 ## 6. Ongoing operations
 
 - **Update**: stop new admission before any restart. Create
-  `/dev/shm/marketplace-draining` in the supplier container. Wait until
+  `/dev/shm/marketplace-draining` in the supplier container. This path is the
+  default of `DRAIN_MARKER_PATH`. Leave that variable unset on a live supplier,
+  because the deploy script and these steps use the default path. Wait until
   `/status` reports `active_sessions: 0` and `status` is `free` or `offline`.
   Treat an unreadable response, an unknown value, or a timeout as failure.
   Leave the old container running. After a successful recreate, the tmpfs
@@ -316,8 +375,15 @@ requires `tx:retire-advert` (refunds the advert bond) + a fresh post-advert
   maintenance only after every supplier is healthy on the new image.
 - **Model swap**: `tx:retire-advert` → post-advert with the new `--model` →
   new `ADVERT_REF` in the env file → drain, then `up -d --force-recreate`.
-- **Wallet health**: keep the 2-UTxO shape; run `tx:consolidate-wallet` if
-  script-spends start failing with collateral-selector errors.
+- **Wallet health**: the supplier reshapes its wallet by itself (each 10
+  minutes, and after a failed Claim) when the wallet holds no collateral
+  UTxO, more than 150 UTxOs, or a working UTxO below 25 AP3X while the other
+  UTxOs hold at least 8 AP3X. One reshape spends at most 180 UTxOs, so a
+  large wallet needs several runs. The supplier stops after 6 reshapes in
+  24 hours: a busy wallet below about 35 AP3X, or a wallet above about 950
+  UTxOs, reaches that limit. Search the log for `[wallet-health] HALT`:
+  after it, the supplier does not reshape until a restart. By hand:
+  `tx:consolidate-wallet`.
 - **Stuck Submitted escrows**: a job you Submitted that the buyer never
   Accepted (buyer-side timeout, crash) sits in `Submitted` holding the
   payment and both bonds. After the 10 min accept window only your
@@ -356,6 +422,25 @@ requires `tx:retire-advert` (refunds the advert bond) + a fresh post-advert
    up and crash-loops instead of failing to parse — check logs on first boot.
 8. Wallet fragmentation (>2 UTxOs, none ≥5 AP3X) breaks all script-spends
    with a lucid collateral selector error; fix with `tx:consolidate-wallet`.
+9. The Node `fetch` of the supplier gives up after 300 s on a call whose
+   provider sends no response header, or no body data, for that long, whatever
+   `OPENAI_TIMEOUT_MS` is. Measure when the provider sends its header before
+   you advertise more than 300000 ms. DeepSeek sends the header at once and
+   keep-alive lines while it works. A Codex proxy streams
+   (`OPENAI_RESPONSES_STREAM_ONLY=1`). Hetzner Chat Completions sends the header
+   when the answer is complete: set `OPENAI_CHAT_STREAM_ONLY=1`, and
+   `OPENAI_CONTEXT_TOKENS` for the window, as `docs/HETZNER_SETUP.md` says.
+10. OpenRouter routes a call that carries `max_output_tokens` only to providers
+    that declare at least that limit (`GET /api/v1/models/<id>/endpoints`, field
+    `max_completion_tokens`), and relaxes this only when no provider qualifies.
+    A prompt plus the output limit must also fit the context window, or
+    OpenRouter answers HTTP 400. `OPENAI_MAX_TOKENS` is the default of every call
+    without a buyer limit. A value at the model maximum shrinks the provider
+    pool of those calls (2026-11-09, `deepseek/deepseek-v4-flash`: 14 providers
+    at 131072, 6 at 943717) and leaves little room for the prompt (kimi-k2.6 at
+    235929: 26,215 tokens). For an OpenRouter supplier with a high advert cap,
+    leave `OPENAI_MAX_TOKENS` empty. A buyer limit still passes through, capped
+    to the advert.
 
 ## 8. Key references in this repo
 
@@ -616,6 +701,87 @@ An interrupted build needs a new model-spend approval.
 Control startup removes only the containers that belong to its recorded attempts.
 If removal fails, restore Docker access and restart control before another build.
 Do not delete the attempt records to bypass cleanup.
+
+#### Re-advertise published slots for the identity release
+
+After the escrow switch (Part 2 §9.6), the gateway and the buyer SDK route only identity-layout adverts.
+A slot that has a legacy advert needs a second advert in the identity layout before the switch.
+The publisher journals each advert as a generation of the same publication.
+Generation 1 is the publish advert. A re-advertisement is the next generation.
+The slot keeps one publication, and it has at most one live advert of each layout.
+The publication view (`GET /publications/<id>`) keeps the publish advert.
+
+Prerequisites for each slot:
+
+- The publisher runs a release with these routes. Its first start migrates the advert journal in place and keeps every row.
+- The slot `env` in the targets file sets `IDENTITY_POLICY_ID`.
+  Also set `IDENTITY_ESCROW_REF_UTXO` and `IDENTITY_ADVERT_REF_UTXO`, so that the supplier uses the reference scripts.
+- The record of the slot lists the slot key with `mcp.tool.execute.v1`.
+  Register it with `POST /targets/<id>/record` and `POST /targets/<id>/record/submit`, or set `AGENT_ID` to an existing record.
+- A change to the targets file or to `paper2agent/.env.publisher` takes effect only after a publisher restart.
+  The three routes below need no restart.
+
+Each route needs the publisher bearer token.
+In production, Traefik accepts `/p2a/targets` only from the build host.
+
+| Route | Body | Result |
+|---|---|---|
+| `GET /targets/<id>/adverts` | none | The slot adverts view. It reads a pending outcome from the chain. It never signs. |
+| `POST /targets/<id>/readvert` | `{"confirm":true,"max_debit_lovelace":"3000000"}` | Posts the identity advert one time. |
+| `POST /targets/<id>/switch` | none | Restarts only the supplier of the slot, with the identity advert. |
+| `POST /targets/<id>/retire-legacy` | `{"confirm":true,"max_debit_lovelace":"5000000"}` | Retires the legacy advert. |
+
+Each route answers with the slot adverts view:
+`target_id`, `publication_id`, `agent_id`, `serving_advert_ref` (the advert that the publisher gives the supplier),
+`child_advert_ref` (the advert of the ready supplier, or `null`), `error`, and `adverts`.
+Each item of `adverts` has `generation`, `layout` (`legacy` or `identity`), `agent_id`, `advert_ref`, `tx_hash`, `state`,
+`serving`, `wallet_debit_lovelace`, `signed_at`, `confirmed_at`, `switched_at`, `ended_at` and `retire_tx_hash`.
+The states are `pending` (journaled, not confirmed), `live`, `retiring` (a journaled RetireAdvert transaction is not confirmed),
+`retired` (the advert output is spent) and `expired` (the transaction did not confirm and cannot confirm).
+
+Readvert:
+
+- It copies the offer of the publish advert: the same manifest hash, model, price, bonds, processing time and endpoint.
+  It adds `agent_id`, the agent of the slot record.
+- It refuses before it signs: `409 slot_not_published`, `identity_not_configured`, `live_chain_disabled`,
+  `slot_record_required` or `slot_record_invalid`.
+- The slot key signs the transaction.
+  The publisher checks the signed wallet debit against `max_debit_lovelace` and journals the signed bytes before broadcast.
+  The debit is the advert deposit (about 2.04 AP3X) and the fee, as for the publish advert (2.68 AP3X on mainnet). Approve 3 AP3X.
+- A repeated request never signs again. It returns the journaled advert, or reads its outcome from the chain.
+  When the answer has an unknown outcome, repeat the request or read the view.
+- An unconfirmed advert becomes `expired` only when its wallet inputs are unspent 43,200 slots after its validity ends.
+  Then the next readvert signs a new generation.
+
+Until the switch, both adverts are on chain and the supplier serves the legacy advert.
+A buyer that selects the identity advert gets an offer mismatch before it posts an escrow, because `/capability` shows the legacy `advert_ref`.
+A new escrow that a buyer posts anyway gets `404 escrow_unavailable` at admission, before any Claim.
+After the switch, the same applies to the legacy advert.
+
+Switch:
+
+- It records the switch first. After a publisher restart, the supplier also starts with the identity advert.
+- The supplier of the slot refuses new paid and free calls (`503 supplier_draining`) and finishes its active work, for at most 15 minutes.
+  Then it stops and starts again with the `ADVERT_REF` and `AGENT_ID` of the identity advert. The other slots do not restart.
+- The answer waits for at most 240 seconds. Then read `GET /targets/<id>/adverts` until `child_advert_ref` is the identity `advert_ref`.
+- When the active work does not finish in 15 minutes, the supplier keeps the legacy advert. Send the switch again.
+- Refusals: `409 identity_advert_missing`, `identity_advert_pending` and `identity_advert_unavailable`.
+
+Retire-legacy:
+
+- It refuses with `409 identity_advert_not_live` unless the identity advert is confirmed, switched, unspent, and served by a ready supplier.
+- It spends the legacy advert output and pays its deposit back to the slot wallet, less the fee.
+  The approval covers the worst case, the 5 AP3X collateral of a failed script. Approve `"5000000"`.
+- The publisher journals each attempt before broadcast. All attempts spend the same advert output, so at most one confirms.
+  A repeated request reads the outcome from the chain. It sends a journaled attempt again while that attempt can confirm.
+  It signs a new attempt only after the earlier attempt expired.
+
+Operator steps for each published slot. Do one slot at a time, because a supplier start uses memory:
+
+1. Before the switch: `POST /targets/<id>/readvert`. Read the view until the identity advert is `live`.
+2. At the escrow switch: `POST /targets/<id>/switch`. Read the view until `child_advert_ref` is the identity `advert_ref`.
+3. Check the tool: `GET /p2a/tools/<id>/capability` shows the identity `advert_ref` and the `agent_id`.
+4. `POST /targets/<id>/retire-legacy`. Read the view until the legacy advert is `retired`.
 
 ### Prepare the local package
 

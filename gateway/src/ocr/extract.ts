@@ -47,8 +47,10 @@ import type { KeyContext } from "../sdk/registry.js";
 import { requireKey } from "../middleware/apiKeyAuth.js";
 import { asyncHandler } from "../middleware/http.js";
 import { selectCandidates, type SupplierCandidate } from "../routing/selectSupplier.js";
+import { newAdvertsOnly } from "../routing/escrowSwitch.js";
 import { preflight } from "../onchain/preflight.js";
 import { resolveSubmittedRef, acceptAndConfirm, oneShotBudgetMs } from "../onchain/settle.js";
+import { keepReceipt } from "../onchain/receipts.js";
 import { ensureWalletHealthy } from "../walletHealth.js";
 import { badRequest, forbidden, notFound, paymentRequired, toGatewayError } from "../openai/errors.js";
 
@@ -209,6 +211,7 @@ export function makeOcrExtractHandler(deps: GatewayDeps) {
       model: parsed.model,
       capabilityId,
       fetchFn: deps.fetchFn,
+      newAdvertsOnly: await newAdvertsOnly(deps),
     });
     if (candidates.length === 0) {
       throw notFound(
@@ -307,6 +310,7 @@ async function runOcrOneShot(
           mime: parsed.mime,
           output_format: parsed.output_format,
           payment_lovelace: cand.priceLovelace,
+          pollIntervalMs: config.oneShotPollIntervalMs,
         });
         used = cand;
         break;
@@ -324,6 +328,10 @@ async function runOcrOneShot(
 
     // Settle: resolve the live Submitted ref, Accept, await confirmation.
     escrowRefStr = `${result.escrowRef.txHash}#${result.escrowRef.index}`;
+    // The SDK verified this receipt (agent_did included). If the Accept below
+    // does not happen, the sweeper Accepts only with a kept receipt
+    // (onchain/receipts.ts).
+    keepReceipt(store, keyId, escrowRefStr, result.receipt, result.receiptSignature);
     const submittedRef = await resolveSubmittedRef({
       chain,
       indexerUrl: config.indexerUrl,

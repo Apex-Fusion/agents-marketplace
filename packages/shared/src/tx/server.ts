@@ -10,14 +10,27 @@
  */
 
 export { loadEscrowScript, loadAdvertScript } from "./internal/liveCbor.js";
+export type { RefUtxoEnvKey } from "./internal/liveCbor.js";
+export { loadIdentityEscrowScript, loadIdentityAdvertScript } from "./internal/liveIdentityCbor.js";
 export { pkhToEnterpriseAddress } from "./internal/pkhAddress.js";
 export type {
-  LivePublishRefScriptsParams,
-  PublishRefScriptsBuildResult,
+  PublishedReference,
+  PublishReferenceScriptsArgs,
+  PublishReferenceScriptsTx,
+  ReferenceScript,
 } from "./internal/publishReferenceScripts.js";
-export { buildLiveTxForPublishReferenceScripts } from "./internal/publishReferenceScripts.js";
+export {
+  buildPublishReferenceScripts,
+  REFERENCE_SCRIPT_KEY_HASH,
+  referenceScriptAddress,
+} from "./internal/publishReferenceScripts.js";
 export type { SignedTransactionInfo, SignedTransactionFinancials } from "./internal/signedTransaction.js";
 export { inspectSignedTransaction, inspectSignedTransactionFinancials } from "./internal/signedTransaction.js";
+
+// ── Health of the decoder library in a process ──────────────────────────
+// Only a process that loads the library imports this barrel, so only such a process can start the check.
+export type { DecoderHealth, DecoderHealthOptions } from "./internal/decoderHealth.js";
+export { startDecoderHealth } from "./internal/decoderHealth.js";
 
 // ── Wallet consolidate (one-shot operational tx; live-only) ─────────────
 export type {
@@ -26,6 +39,7 @@ export type {
 } from "./wallet/consolidateWallet.js";
 export { buildConsolidateWalletTx } from "./wallet/consolidateWallet.js";
 export type {
+  ConsolidateLimits,
   ConsolidateReason,
   PlannedConsolidate,
   UtxoLike,
@@ -47,6 +61,9 @@ export type {
   WithdrawWalletBuildResult,
 } from "./wallet/withdrawWallet.js";
 export { buildWithdrawTx } from "./wallet/withdrawWallet.js";
+
+// ── Address text checks (before Lucid reads an address text) ────────────
+export { MAX_ADDRESS_TEXT_LENGTH, checkedAddressText, checkedShelleyAddress, isAddressRefusal } from "./internal/addressText.js";
 
 // ── Surplus Merkle-batch anchor (live-only) ────────────────────────────
 export type {

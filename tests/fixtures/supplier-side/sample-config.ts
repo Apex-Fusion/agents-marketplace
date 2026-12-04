@@ -1,12 +1,20 @@
 /**
- * Supplier-side sample config fixture — M1-C RED phase
+ * Supplier-side sample config fixture (M1-C)
  *
  * Provides a deterministic SupplierConfig for test injection.
  * Built INDEPENDENTLY from buyer-side fixtures. No shared helpers.
  */
 
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { SupplierConfig } from "../../../supplier/src/config.js";
 import { SUPPLIER_PKH, SUPPLIER_PRIVATE_KEY_HEX } from "./wallet-keys.js";
+
+/**
+ * The drain marker of every test config: a temp path that no test creates. The default marker, /dev/shm/marketplace-draining, is a
+ * host file: a host that holds it would turn each route test into 503 supplier_draining.
+ */
+export const NO_DRAIN_MARKER = join(tmpdir(), `marketplace-no-drain-marker-${process.pid}`);
 
 /** The advert UTxO that this supplier's config points at. */
 export const SAMPLE_ADVERT_TX_HASH = "b".repeat(64);
@@ -15,7 +23,7 @@ export const SAMPLE_ADVERT_INDEX = 0;
 /** A deterministic valid 64-char hex tx hash for use in escrow refs. */
 export const SAMPLE_ESCROW_TX_HASH = "f".repeat(64);
 
-/** Full supplier config used in route handler tests. */
+/** Full supplier config used in route handler tests. It sets every field of SupplierConfig, so a new field breaks this one file and not each test. */
 export function buildSampleConfig(): SupplierConfig {
   return {
     supplierPrivKeyHex: SUPPLIER_PRIVATE_KEY_HEX,
@@ -28,8 +36,10 @@ export function buildSampleConfig(): SupplierConfig {
     openaiUpstreamApi: "responses",
     openaiResponsesUrl: "",
     openaiResponsesStreamOnly: false,
+    openaiChatStreamOnly: false,
     openaiReasoningDisabled: false,
     openaiMaxTokens: 0,
+    openaiContextTokens: 0,
     openaiSessionPassthrough: false,
     openaiModelOverride: "",
     advertRef: {
@@ -42,9 +52,21 @@ export function buildSampleConfig(): SupplierConfig {
     piperUrl: "",
     piperTimeoutMs: 120_000,
     capabilityKind: "chat",
+    chatIdleTimeoutMs: 300_000,
     maxChatSessions: 1,
     chatSettleMode: "full",
+    ocrUpstream: "openai-vision",
+    datalabApiKey: "",
+    datalabBaseUrl: "https://www.datalab.to",
+    datalabMode: "accurate",
+    datalabTimeoutMs: 120_000,
+    ocrPromptOverride: "",
+    hfModelRevision: "",
+    revisionProbeUrl: "",
+    revisionProbeMode: "off",
     liveChain: false,
+    walletHealthIntervalMs: 0, // 0 turns the periodic wallet check off
+    drainMarkerPath: NO_DRAIN_MARKER,
     reseller: null,
   };
 }
@@ -70,15 +92,6 @@ export function buildSampleOcrConfig(): SupplierConfig {
     openaiMaxTokens: 0,
     openaiReasoningDisabled: false,
     capabilityKind: "ocr",
-    ocrUpstream: "openai-vision",
-    datalabApiKey: "",
-    datalabBaseUrl: "https://www.datalab.to",
-    datalabMode: "accurate",
-    datalabTimeoutMs: 120_000,
-    ocrPromptOverride: "",
-    hfModelRevision: "",
-    revisionProbeUrl: "",
-    revisionProbeMode: "off",
   };
 }
 
@@ -103,6 +116,7 @@ export function buildSampleEnv(): Record<string, string> {
     NETWORK_ID: "0",
     PORT: "8080",
     OLLAMA_TIMEOUT_MS: "120000",
+    DRAIN_MARKER_PATH: NO_DRAIN_MARKER,
   };
 }
 

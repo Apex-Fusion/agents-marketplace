@@ -2,7 +2,7 @@
 #   (Hetzner Inference / Qwen3.8-27B — one-off `llm.text.generate.v1`)
 #
 # Hetzner-backed supplier. LLM_BACKEND=openai pointed directly at Hetzner's
-# hosted inference API (OpenAI-compatible at https://inference.hetzner.com/api).
+# hosted inference API (OpenAI-compatible at https://inference.hetzner.com/v1).
 # No local proxy container — reachable over public HTTPS.
 #
 # One of the Hetzner-backed suppliers (models x {one-off, chat-session});
@@ -19,6 +19,11 @@
 #        SUPPLIER_PUB_KEY_HEX, OPENAI_API_KEY, OGMIOS_URL, NETWORK_ID=1,
 #        VECTOR_ZERO_TIME_MS, ESCROW_REF_UTXO, ADVERT_REF_UTXO, ADVERT_REF,
 #        LIVE_CHAIN=1
+#        Identity release (Part 2 §9.2, §9.6): IDENTITY_POLICY_ID, AGENT_ID,
+#        IDENTITY_ESCROW_REF_UTXO, IDENTITY_ADVERT_REF_UTXO
+#        For tx:register-record (docs/DEPLOY_NEW_SUPPLIER.md §4.8):
+#        IDENTITY_REF_UTXO, IDENTITY_CONTROLLER_PUB_KEY_HEX. Its offline `sign`
+#        step reads SIGNER_PRIV_KEY_HEX; never put that key in this file.
 #   3. Networks already exist (created by the canonical supplier compose):
 #        docker network create marketplace-mainnet-net   # one-shot
 #        # traefik-net is created by the Traefik project
@@ -44,8 +49,8 @@ services:
       LLM_BACKEND: openai
       OPENAI_UPSTREAM_API: chat-completions
       # No /v1 suffix — supplier/src/openai.ts appends /v1/chat/completions
-      # (Hetzner serves at https://inference.hetzner.com/api/v1/...).
-      OPENAI_BASE_URL: https://inference.hetzner.com/api
+      # (Hetzner serves at https://inference.hetzner.com/v1/...).
+      OPENAI_BASE_URL: https://inference.hetzner.com
       # Reasoning-style models can be slow; matches the advert's
       # max_processing_ms (300000).
       OPENAI_TIMEOUT_MS: "300000"

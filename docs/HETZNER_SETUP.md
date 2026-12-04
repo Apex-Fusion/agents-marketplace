@@ -8,6 +8,14 @@
 > mainnet supplier nodes that use **Hetzner Inference**
 > (`https://inference.hetzner.com`) as their **compute backend** for bonded
 > inference work commissioned on Vector. Config only — no code changes.
+>
+> **Hetzner notice (2026-11):** the Inference experiment becomes an official
+> product. The API moved from `https://inference.hetzner.com/api/v1` to
+> `https://inference.hetzner.com/v1`; the old URL fails after 2026-11-10. The
+> four suppliers use the new URL since 2026-11-04. The official product has
+> no Qwen models, and the experiment ends on 2026-12-08. All four suppliers
+> serve Qwen models, so they stop working on that date unless they move to
+> another model or backend.
 
 ---
 
@@ -26,7 +34,7 @@ One supplier per (model × capability) — both the one-off
 
 | Supplier name | Model (on-chain + API param, verbatim) | Capability | Advert max_output_tokens |
 |---|---|---|---|
-| `qwen35b` | `Qwen/Qwen3.6-35B-A3B-FP8` | `llm.text.generate.v1` | 262144 |
+| `qwen35b` | `Qwen/Qwen3.6-35B-A3B-FP8` | `llm.text.generate.v1` | 65536 (see below) |
 | `qwen35b-chat` | `Qwen/Qwen3.6-35B-A3B-FP8` | `llm.chat.v1` | 262144 |
 | `qwen38` | `Qwen3.8-27B` | `llm.text.generate.v1` | 262144 |
 | `qwen38-chat` | `Qwen3.8-27B` | `llm.chat.v1` | 262144 |
@@ -40,10 +48,30 @@ still hold funds and their env files remain on the host.
 Shared advert parameters: price **200000 lovelace (0.2 AP3X)** flat per job,
 bonds **1000000 lovelace (1 AP3X)** both sides, `max_processing_ms` **300000**
 for one-off / **1800000** for chat (the session spans the whole conversation).
-`max_output_tokens` is set to the model context length. With
+`max_output_tokens` is set to the model context length, except for `qwen35b`
+(see "Long calls"). With
 `OPENAI_MAX_TOKENS` unset, the supplier forwards a buyer
 `max_output_tokens` request as Chat Completions `max_tokens`, clamped to the
 advert cap. When the buyer omits it, no token limit is sent upstream.
+
+Long calls: Hetzner sends the response header only when the whole answer is
+complete, and the Node `fetch` of the supplier gives up on a call without a
+header after 300 s, whatever `OPENAI_TIMEOUT_MS` is. A supplier whose advert
+allows more than 300 s sets `OPENAI_CHAT_STREAM_ONLY=1`. The supplier then reads
+the provider's SSE and returns the same Response as the buffered call (the
+message Item has no id, and reasoning deltas are dropped as the buffered call
+drops `message.reasoning`). Hetzner also refuses a `max_tokens` that leaves no
+room for the prompt (`maximum context length is 262144 … you requested 262144
+output tokens`). Such a supplier sets `OPENAI_CONTEXT_TOKENS` to the
+`max_model_len` of `GET /v1/models` (262144 for the Qwen models). It then caps an
+output limit to the window minus an upper bound of the input (3 + 8 per Item,
+plus the UTF-8 bytes of the request JSON). Since 2026-11-09 `qwen35b` runs with
+both switches, `max_processing_ms` 3600000, `OPENAI_TIMEOUT_MS` 3600000 and
+advert `max_output_tokens` 65536. Hetzner stops every call of
+`Qwen/Qwen3.6-35B-A3B-FP8` at 65536 output tokens (`finish_reason: length`), also
+when the request asks for more: a direct stream with `max_tokens` 100000 ended at
+65536 tokens, and so did a gateway call with 262144 committed (2026-11-09). So
+65536 is the advert limit. A call of that size runs 11 to 19 minutes.
 
 Names follow the brand-by-model convention; the retired `ds-flash-htz`
 carried a `-htz` suffix only because `deepseek-flash-*` was already taken by
@@ -67,13 +95,13 @@ the OpenRouter fleet serving `deepseek/deepseek-v4-flash`.
 
 ## 3. Verify the backend before spending on-chain
 
-The model ids come from `GET https://inference.hetzner.com/api/v1/models`.
+The model ids come from `GET https://inference.hetzner.com/v1/models`.
 This list changes, so check it before every new advert. The supplier sends
 the advert model verbatim. Probe the configured compatibility API before
 posting:
 
 ```bash
-curl -sS -X POST https://inference.hetzner.com/api/v1/chat/completions \
+curl -sS -X POST https://inference.hetzner.com/v1/chat/completions \
   -H "Authorization: Bearer $HETZNER_KEY" -H "Content-Type: application/json" \
   -d '{"model":"Qwen3.8-27B","messages":[{"role":"user","content":"ping"}]}' \
   | jq '{content:.choices[0].message.content,usage}'
@@ -137,8 +165,9 @@ docker compose -f deploy/mainnet/docker-compose.supplier-<name>.yml up -d
 
 - Keep `OPENAI_UPSTREAM_API=chat-completions`. Hetzner does not use the
   default native Responses path.
-- Set `OPENAI_BASE_URL=https://inference.hetzner.com/api`. Do not add `/v1`;
-  the compatibility adapter appends `/v1/chat/completions`.
+- Set `OPENAI_BASE_URL=https://inference.hetzner.com`. Do not add `/v1` or
+  the old `/api` prefix; the compatibility adapter appends
+  `/v1/chat/completions`.
 - Leave `OPENAI_RESPONSES_URL` and `OPENAI_RESPONSES_STREAM_ONLY` unset.
 - Leave `OPENAI_REASONING` unset. In Chat Completions mode, `off` sends the
   OpenRouter-only `reasoning:{enabled:false}` extension.
@@ -147,7 +176,9 @@ docker compose -f deploy/mainnet/docker-compose.supplier-<name>.yml up -d
 - Retired Kimi and DeepSeek ids matched the buyer PDF allowlist. Current Qwen
   ids do not. Buyer operators can change `PDF_MODEL_ALLOWLIST` and
   `PDF_MODEL_DENYLIST`.
-- Keep `OPENAI_TIMEOUT_MS` at or below advert `max_processing_ms`.
+- Keep `OPENAI_TIMEOUT_MS` at or below advert `max_processing_ms`. Above
+  300000 ms also set `OPENAI_CHAT_STREAM_ONLY=1` and `OPENAI_CONTEXT_TOKENS`
+  (see section 1), or every call that runs longer than 300 s fails.
 - Chat compatibility cannot represent Responses reasoning Items or `text`
   controls. It rejects those requests before Claim. Supported function tools
   are translated to Chat Completions form.

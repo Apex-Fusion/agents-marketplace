@@ -1,30 +1,32 @@
 /**
- * ogmios-lucid-provider.test.ts — RED phase tests for OgmiosLucidProvider
+ * ogmios-lucid-provider.test.ts — OgmiosLucidProvider
  *
- * Verifies that OgmiosLucidProvider satisfies the lucid-evolution Provider
- * interface by issuing the correct Ogmios JSON-RPC calls and parsing
- * responses into the shapes lucid expects.
+ * OgmiosLucidProvider gives lucid-evolution its Provider interface with Ogmios JSON-RPC calls (no Kupo) and maps the answers to the
+ * shapes that lucid expects. A read request goes through fetchOgmiosRead, which holds the retry rule once; the rule itself is tested in
+ * read-only-ogmios-provider.test.ts. This file tests:
+ *   A. The reads: the request, the mapped answer, and that each read method reaches fetchOgmiosRead.
+ *   B. A call that gets no result: the text of each error.
+ *   C. submitTx(): its own code. Success, request shape, and exactly one try for every error.
+ *   D. The methods that are stubs.
  *
  * All network calls are mocked via injected fetch. No real Ogmios.
- *
- * Coverage:
- *   A. getProtocolParameters
- *   B. getUtxos(address)
- *   C. getUtxosByOutRef([{txHash, outputIndex}])
- *   D. submitTx
- *   E. awaitTx
- *   F. getDatum
- *   G. Stubbed: getDelegation, getUtxosWithUnit, getUtxoByUnit
- *   H. Adversarial: HTTP 5xx, JSON-RPC error, malformed response
- *
- * M1-F-4 RED — tests fail until Catherine implements OgmiosLucidProvider.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from "vitest";
 import {
   OgmiosLucidProvider,
   NotSupportedInM1F4Error,
 } from "../../packages/shared/src/chain/OgmiosLucidProvider.js";
+import { makeOgmiosProtocolParams } from "../fixtures/chain-codec/ogmios-protocol-parameters.js";
+import {
+  HTTP_500,
+  OGMIOS_TEST_ADDRESS,
+  instantSleep,
+  makeOgmiosUtxo,
+  rpcError,
+  rpcOk,
+  timeoutError,
+} from "../fixtures/chain-codec/ogmios-http.js";
 
 // ─── fetch mock setup ──────────────────────────────────────────────────────────
 
@@ -34,374 +36,386 @@ beforeEach(() => {
   mockFetch.mockReset();
 });
 
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 const TEST_URL = "http://localhost:1337";
 const DUMMY_TX_HASH = "a".repeat(64);
 const DUMMY_TX_CBOR = "84a500818258200000000000000000000000000000000000000000000000000000000000000000000d80a0f5f6";
-const DUMMY_ADDRESS = "addr_test1vrmee5s2tqcxcgnhel8ddyjta77s76xftcsc0qcdwpajpdgjdd5nn";
+const ADDRESS = OGMIOS_TEST_ADDRESS;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function rpcOk<T>(result: T) {
-  return {
-    ok: true,
-    json: async () => ({ jsonrpc: "2.0", result }),
-  };
+function makeProvider() {
+  return new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
 }
 
-function rpcError(code: number, message: string, data?: unknown) {
-  return {
-    ok: true,
-    json: async () => ({ jsonrpc: "2.0", error: { code, message, data } }),
-  };
+// ─── A. The reads: the request, the mapped answer, the retry wiring ────────────
+
+/**
+ * Ogmios protocol parameters with a value that differs from the built-in default of each field. A mapping that falls back to its
+ * defaults does not give the values of NODE_PARAMETERS.
+ */
+const NODE_PARAMS = {
+  ...makeOgmiosProtocolParams(),
+  minFeeCoefficient: 47,
+  minFeeConstant: { ada: { lovelace: 155_400 } },
+  maxTransactionSize: { bytes: 16_500 },
+  maxValueSize: { bytes: 5_100 },
+  stakeCredentialDeposit: { ada: { lovelace: 2_100_000 } },
+  stakePoolDeposit: { ada: { lovelace: 510_000_000 } },
+  delegateRepresentativeDeposit: { ada: { lovelace: 520_000_000 } },
+  governanceActionDeposit: { ada: { lovelace: 110_000_000_000 } },
+  prices: { memory: "0.0600", steps: "0.0000800" },
+  maxExecutionUnitsPerTransaction: { memory: 14_100_000, cpu: 10_100_000_000 },
+  coinsPerUtxoByte: { ada: { lovelace: 4_400 } },
+  collateralPercentage: 160,
+  maxCollateralInputs: 4,
+};
+
+const NODE_PARAMETERS = {
+  minFeeA: 47,
+  minFeeB: 155_400,
+  maxTxSize: 16_500,
+  maxValSize: 5_100,
+  keyDeposit: 2_100_000n,
+  poolDeposit: 510_000_000n,
+  drepDeposit: 520_000_000n,
+  govActionDeposit: 110_000_000_000n,
+  priceMem: 0.06,
+  priceStep: 0.00008,
+  maxTxExMem: 14_100_000n,
+  maxTxExSteps: 10_100_000_000n,
+  coinsPerUtxoByte: 4_400n,
+  collateralPercentage: 160,
+  maxCollateralInputs: 4,
+  minFeeRefScriptCostPerByte: 15,
+  costModels: { PlutusV1: {}, PlutusV2: {}, PlutusV3: {} },
+};
+
+const OUT_REF = { txHash: DUMMY_TX_HASH, outputIndex: 1 };
+/** The Lucid UTxO that the provider builds from `makeOgmiosUtxo(DUMMY_TX_HASH, 1, 5_000_000)`. */
+const LUCID_UTXO = {
+  txHash: DUMMY_TX_HASH,
+  outputIndex: 1,
+  address: ADDRESS,
+  assets: { lovelace: 5_000_000n },
+  datumHash: null,
+  datum: null,
+  scriptRef: null,
+};
+const OUTPUT = makeOgmiosUtxo(DUMMY_TX_HASH, 1, 5_000_000);
+const OUT_REF_PARAMS = { outputReferences: [{ transaction: { id: DUMMY_TX_HASH }, index: 1 }] };
+
+interface ReadCase {
+  name: string;
+  call: (provider: OgmiosLucidProvider) => Promise<unknown>;
+  /** The JSON-RPC request that the call sends. */
+  method: string;
+  params?: unknown;
+  /** The `result` of the Ogmios answer, and the value that the call returns for it. */
+  answer: unknown;
+  value: unknown;
 }
 
-function makeOgmiosProtocolParams() {
-  return {
-    minFeeCoefficient: 44,
-    minFeeConstant: { ada: { lovelace: 155381 } },
-    maxTransactionSize: { bytes: 16384 },
-    maxValueSize: { bytes: 5000 },
-    stakeCredentialDeposit: { ada: { lovelace: 2000000 } },
-    stakePoolDeposit: { ada: { lovelace: 500000000 } },
-    monetaryExpansion: "0.003",
-    treasuryExpansion: "0.2",
-    minStakePoolCost: { ada: { lovelace: 340000000 } },
-    prices: { memory: "0.0577", steps: "0.0000721" },
-    maxExecutionUnitsPerTransaction: { memory: 14000000, cpu: 10000000000 },
-    coinsPerUtxoByte: { ada: { lovelace: 4310 } },
-    collateralPercentage: 150,
-    maxCollateralInputs: 3,
-    plutusCostModels: {
-      "plutus:v1": {},
-      "plutus:v2": {},
-      "plutus:v3": {},
+const READS: ReadCase[] = [
+  {
+    name: "getProtocolParameters",
+    call: (provider) => provider.getProtocolParameters(),
+    method: "queryLedgerState/protocolParameters",
+    answer: NODE_PARAMS,
+    value: NODE_PARAMETERS,
+  },
+  {
+    name: "getUtxos",
+    call: (provider) => provider.getUtxos(ADDRESS),
+    method: "queryLedgerState/utxo",
+    params: { addresses: [ADDRESS] },
+    answer: [OUTPUT],
+    value: [LUCID_UTXO],
+  },
+  {
+    name: "getUtxosByOutRef",
+    call: (provider) => provider.getUtxosByOutRef([OUT_REF]),
+    method: "queryLedgerState/utxo",
+    params: OUT_REF_PARAMS,
+    answer: [OUTPUT],
+    value: [LUCID_UTXO],
+  },
+  {
+    name: "evaluateTx",
+    call: (provider) => provider.evaluateTx(DUMMY_TX_CBOR),
+    method: "evaluateTransaction",
+    params: { transaction: { cbor: DUMMY_TX_CBOR } },
+    answer: [{ validator: { purpose: "spend", index: 0 }, budget: { memory: 5000, cpu: 10000 } }],
+    value: [{ redeemer_tag: "spend", redeemer_index: 0, ex_units: { mem: 5000, steps: 10000 } }],
+  },
+  {
+    // The poll asks for output 0 of the transaction and is true when any output of the transaction comes back.
+    name: "awaitTx",
+    call: (provider) => provider.awaitTx(DUMMY_TX_HASH, 500),
+    method: "queryLedgerState/utxo",
+    params: { outputReferences: [{ transaction: { id: DUMMY_TX_HASH }, index: 0 }] },
+    answer: [makeOgmiosUtxo(DUMMY_TX_HASH, 0)],
+    value: true,
+  },
+];
+
+describe("OgmiosLucidProvider — the reads", () => {
+  it.each(READS)("$name posts its JSON-RPC request and returns the mapped answer", async ({ call, method, params, answer, value }) => {
+    mockFetch.mockResolvedValueOnce(rpcOk(answer));
+
+    await expect(call(makeProvider())).resolves.toEqual(value);
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = mockFetch.mock.calls[0];
+    expect(url).toBe(TEST_URL);
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body)).toEqual({ jsonrpc: "2.0", method, params, id: expect.stringMatching(UUID) });
+  });
+
+  // Each method reaches fetchOgmiosRead with its own method name, its timeout and its sleep. The rule itself is tested in
+  // read-only-ogmios-provider.test.ts.
+  it.each(READS)("$name returns the answer of try 2 after one HTTP 500", async ({ call, method, answer, value }) => {
+    const sleep = vi.fn(instantSleep);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    mockFetch.mockResolvedValueOnce(HTTP_500).mockResolvedValueOnce(rpcOk(answer));
+
+    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch, sleep, timeoutMs: 1234 });
+    await expect(call(provider)).resolves.toEqual(value);
+
+    expect(warn.mock.calls).toEqual([[`[ogmios] retry 1/2 method=${method} cause=500`]]);
+    expect(sleep.mock.calls).toEqual([[300]]);
+    expect(timeout.mock.calls).toEqual([[1234], [1234]]);
+  });
+
+  it("returns [] for an address and for references that the node does not list", async () => {
+    mockFetch.mockResolvedValue(rpcOk([]));
+    const provider = makeProvider();
+
+    await expect(provider.getUtxos(ADDRESS)).resolves.toEqual([]);
+    await expect(provider.getUtxosByOutRef([OUT_REF])).resolves.toEqual([]);
+  });
+
+  // A real Ogmios gives a list. For any other result the provider gives one default spend budget, so that lucid sets the ex-units of
+  // the spend (OgmiosLucidProvider.evaluateTx, the fallback after the list case). Before, a diagnostic test reached this code by chance.
+  it("evaluateTx returns one default spend budget when the result is not a list", async () => {
+    mockFetch.mockResolvedValueOnce(rpcOk({}));
+
+    await expect(makeProvider().evaluateTx(DUMMY_TX_CBOR)).resolves.toEqual([
+      { redeemer_tag: "spend", redeemer_index: 0, ex_units: { mem: 1_000_000, steps: 500_000_000 } },
+    ]);
+  });
+
+  // The live Vector Ogmios answer uses the Ogmios v6 names for two parameters (commit d786fff).
+  it("reads the Ogmios v6 names for the CPU price and the min-UTxO coefficient", async () => {
+    // The live Vector Ogmios answer: no `prices` and no `coinsPerUtxoByte`. The
+    // values differ from the built-in defaults, so a fallback to them fails.
+    const { prices: _prices, coinsPerUtxoByte: _coins, ...rest } = makeOgmiosProtocolParams();
+    const live = { ...rest, scriptExecutionPrices: { memory: "600/10000", cpu: "800/10000000" }, minUtxoDepositCoefficient: 4400 };
+    mockFetch.mockResolvedValueOnce(rpcOk(live));
+    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
+
+    const params = await provider.getProtocolParameters();
+
+    expect(params.priceMem).toBeCloseTo(0.06, 12);
+    expect(params.priceStep).toBeCloseTo(0.00008, 12);
+    expect(params.coinsPerUtxoByte).toBe(4400n);
+  });
+});
+
+// ─── B. A call that gets no result ─────────────────────────────────────────────
+
+describe("OgmiosLucidProvider — a call that gets no result throws", () => {
+  const UTXO_METHOD = "queryLedgerState/utxo";
+  const getProtocolParameters = (provider: OgmiosLucidProvider) => provider.getProtocolParameters();
+
+  beforeEach(() => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  // No read method turns such an answer into [] (a caller reads "absent" as "spent"): each throws a plain Error with the text of its
+  // last answer, the text that the callers saw before the retry existed (commit 3259ca9).
+  it.each([
+    {
+      name: "getProtocolParameters() after HTTP 400 with a JSON-RPC error body",
+      call: getProtocolParameters,
+      answer: {
+        ok: false,
+        status: 400,
+        statusText: "Bad Request",
+        json: async () => ({ jsonrpc: "2.0", error: { code: -32600, message: "Invalid Request" } }),
+      },
+      message: "Ogmios HTTP error: 400 Bad Request",
+      calls: 1,
     },
-    minFeeReferenceScripts: { base: 15 },
-    governanceActionDeposit: { ada: { lovelace: 100000000000 } },
-    delegateRepresentativeDeposit: { ada: { lovelace: 500000000 } },
-  };
-}
+    {
+      name: "getUtxos() after HTTP 200 with a JSON-RPC error",
+      call: (provider: OgmiosLucidProvider) => provider.getUtxos(ADDRESS),
+      answer: rpcError(3001, "queryLedgerState error"),
+      message: `Ogmios RPC error (${UTXO_METHOD}): queryLedgerState error`,
+      calls: 1,
+    },
+    {
+      name: "getUtxosByOutRef() after HTTP 200 with no result",
+      call: (provider: OgmiosLucidProvider) => provider.getUtxosByOutRef([OUT_REF]),
+      answer: { ok: true, json: async () => ({ jsonrpc: "2.0" }) },
+      message: `Ogmios RPC response missing 'result' (method=${UTXO_METHOD})`,
+      calls: 1,
+    },
+    {
+      name: "evaluateTx() after HTTP 400",
+      call: (provider: OgmiosLucidProvider) => provider.evaluateTx(DUMMY_TX_CBOR),
+      answer: { ok: false, status: 400, statusText: "Bad Request" },
+      message: "Ogmios HTTP error: 400 Bad Request",
+      calls: 1,
+    },
+    {
+      name: "evaluateTx() after HTTP 200 with a JSON-RPC error",
+      call: (provider: OgmiosLucidProvider) => provider.evaluateTx(DUMMY_TX_CBOR),
+      answer: rpcError(3010, "Script execution failure"),
+      message: "Ogmios evaluate error: Script execution failure",
+      calls: 1,
+    },
+    {
+      name: "getProtocolParameters() after HTTP 500 on all 3 tries",
+      call: getProtocolParameters,
+      answer: HTTP_500,
+      message: "Ogmios HTTP error: 500 Internal Server Error",
+      calls: 3,
+    },
+  ])("$name: the text of the answer, after $calls call(s)", async ({ call, answer, message, calls }) => {
+    mockFetch.mockResolvedValue(answer);
 
-function makeOgmiosUtxo(txId = DUMMY_TX_HASH, index = 0, lovelace = 5_000_000) {
-  return {
-    transaction: { id: txId },
-    index,
-    address: DUMMY_ADDRESS,
-    value: { ada: { lovelace } },
-    datum: null,
-    datumHash: null,
-    script: null,
-  };
-}
-
-// ─── A. getProtocolParameters ──────────────────────────────────────────────────
-
-describe("OgmiosLucidProvider — getProtocolParameters()", () => {
-  it("posts queryLedgerState/protocolParameters to ogmiosUrl", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk(makeOgmiosProtocolParams()));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    await provider.getProtocolParameters().catch(() => {});
-
-    expect(mockFetch).toHaveBeenCalledWith(
-      TEST_URL,
-      expect.objectContaining({ method: "POST" }),
+    const error = await call(new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch, sleep: instantSleep })).then(
+      () => undefined,
+      (e: unknown) => e,
     );
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
-    expect(body.method).toBe("queryLedgerState/protocolParameters");
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).constructor).toBe(Error);
+    expect((error as Error).message).toBe(message);
+    expect(mockFetch).toHaveBeenCalledTimes(calls);
   });
 
-  it("returns a ProtocolParameters with minFeeA as a number", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk(makeOgmiosProtocolParams()));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
+  const notJson = new SyntaxError("Unexpected token < in JSON at position 0");
+  const timeout = timeoutError();
 
-    const params = await provider.getProtocolParameters();
+  it.each([
+    {
+      name: "getProtocolParameters() on a body that is not JSON",
+      call: getProtocolParameters,
+      fail: () => mockFetch.mockResolvedValue({ ok: true, status: 200, json: () => Promise.reject(notJson) }),
+      error: notJson,
+    },
+    {
+      name: "getUtxosByOutRef() on a timeout of fetch",
+      call: (provider: OgmiosLucidProvider) => provider.getUtxosByOutRef([OUT_REF]),
+      fail: () => mockFetch.mockRejectedValue(timeout),
+      error: timeout,
+    },
+    {
+      name: "evaluateTx() on a timeout of fetch",
+      call: (provider: OgmiosLucidProvider) => provider.evaluateTx(DUMMY_TX_CBOR),
+      fail: () => mockFetch.mockRejectedValue(timeout),
+      error: timeout,
+    },
+  ])("$name: the very error, after 1 call", async ({ call, fail, error }) => {
+    fail();
 
-    expect(typeof params.minFeeA).toBe("number");
-  });
+    await expect(call(new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch, sleep: instantSleep }))).rejects.toBe(error);
 
-  it("returns a ProtocolParameters with minFeeB as a number", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk(makeOgmiosProtocolParams()));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const params = await provider.getProtocolParameters();
-
-    expect(typeof params.minFeeB).toBe("number");
-  });
-
-  it("returns coinsPerUtxoByte as bigint", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk(makeOgmiosProtocolParams()));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const params = await provider.getProtocolParameters();
-
-    expect(typeof params.coinsPerUtxoByte).toBe("bigint");
-  });
-
-  it("returns priceMem and priceStep as numbers", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk(makeOgmiosProtocolParams()));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const params = await provider.getProtocolParameters();
-
-    expect(typeof params.priceMem).toBe("number");
-    expect(typeof params.priceStep).toBe("number");
-  });
-
-  it("returns maxTxSize as a number", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk(makeOgmiosProtocolParams()));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const params = await provider.getProtocolParameters();
-
-    expect(typeof params.maxTxSize).toBe("number");
-  });
-
-  it("returns costModels as a non-null object", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk(makeOgmiosProtocolParams()));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const params = await provider.getProtocolParameters();
-
-    expect(params.costModels).toBeDefined();
-    expect(typeof params.costModels).toBe("object");
-  });
-
-  it("throws on HTTP 5xx", async () => {
-    mockFetch.mockResolvedValueOnce({ ok: false, status: 500, statusText: "Internal Server Error" });
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    await expect(provider.getProtocolParameters()).rejects.toThrow();
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 });
 
-// ─── B. getUtxos(address) ─────────────────────────────────────────────────────
-
-describe("OgmiosLucidProvider — getUtxos(address)", () => {
-  it("posts queryLedgerState/utxo with addresses param", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk([]));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    await provider.getUtxos(DUMMY_ADDRESS).catch(() => {});
-
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
-    expect(body.method).toBe("queryLedgerState/utxo");
-    expect(JSON.stringify(body.params)).toContain(DUMMY_ADDRESS);
-  });
-
-  it("returns empty array when no UTxOs at address", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk([]));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const result = await provider.getUtxos(DUMMY_ADDRESS);
-
-    expect(result).toEqual([]);
-  });
-
-  it("returns UTxO array with txHash as string", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk([makeOgmiosUtxo(DUMMY_TX_HASH, 0)]));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const result = await provider.getUtxos(DUMMY_ADDRESS);
-
-    expect(result).toHaveLength(1);
-    expect(result[0].txHash).toBe(DUMMY_TX_HASH);
-  });
-
-  it("returns UTxO with outputIndex as number", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk([makeOgmiosUtxo(DUMMY_TX_HASH, 2)]));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const result = await provider.getUtxos(DUMMY_ADDRESS);
-
-    expect(result[0].outputIndex).toBe(2);
-  });
-
-  it("returns UTxO with assets.lovelace as bigint", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk([makeOgmiosUtxo(DUMMY_TX_HASH, 0, 3_000_000)]));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const result = await provider.getUtxos(DUMMY_ADDRESS);
-
-    expect(typeof result[0].assets.lovelace).toBe("bigint");
-    expect(result[0].assets.lovelace).toBe(3_000_000n);
-  });
-
-  it("returns UTxO with address matching the queried address", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk([makeOgmiosUtxo(DUMMY_TX_HASH, 0)]));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const result = await provider.getUtxos(DUMMY_ADDRESS);
-
-    expect(result[0].address).toBe(DUMMY_ADDRESS);
-  });
-});
-
-// ─── C. getUtxosByOutRef ──────────────────────────────────────────────────────
-
-describe("OgmiosLucidProvider — getUtxosByOutRef()", () => {
-  it("posts queryLedgerState/utxo with outputReferences param", async () => {
-    const ref = { txHash: DUMMY_TX_HASH, outputIndex: 0 };
-    mockFetch.mockResolvedValueOnce(rpcOk([]));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    await provider.getUtxosByOutRef([ref]).catch(() => {});
-
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
-    expect(body.method).toBe("queryLedgerState/utxo");
-    expect(JSON.stringify(body.params)).toContain(DUMMY_TX_HASH);
-  });
-
-  it("returns empty array when outRef not on chain", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk([]));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const result = await provider.getUtxosByOutRef([{ txHash: DUMMY_TX_HASH, outputIndex: 0 }]);
-
-    expect(result).toEqual([]);
-  });
-
-  it("returns the matching UTxO when found", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk([makeOgmiosUtxo(DUMMY_TX_HASH, 1)]));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const result = await provider.getUtxosByOutRef([{ txHash: DUMMY_TX_HASH, outputIndex: 1 }]);
-
-    expect(result).toHaveLength(1);
-    expect(result[0].outputIndex).toBe(1);
-  });
-});
-
-// ─── D. submitTx ──────────────────────────────────────────────────────────────
+// ─── C. submitTx() ─────────────────────────────────────────────────────────────
 
 describe("OgmiosLucidProvider — submitTx()", () => {
-  it("posts submitTransaction with the cbor in params", async () => {
+  it("posts submitTransaction with the cbor and a UUID id, and returns result.transaction.id", async () => {
     mockFetch.mockResolvedValueOnce(rpcOk({ transaction: { id: DUMMY_TX_HASH } }));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
 
-    await provider.submitTx(DUMMY_TX_CBOR).catch(() => {});
+    await expect(makeProvider().submitTx(DUMMY_TX_CBOR)).resolves.toBe(DUMMY_TX_HASH);
 
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
-    expect(body.method).toBe("submitTransaction");
-    expect(JSON.stringify(body.params)).toContain(DUMMY_TX_CBOR);
-  });
-
-  it("returns the txHash from result.transaction.id", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk({ transaction: { id: DUMMY_TX_HASH } }));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const hash = await provider.submitTx(DUMMY_TX_CBOR);
-
-    expect(hash).toBe(DUMMY_TX_HASH);
-  });
-
-  it("throws on Ogmios JSON-RPC error (invalid transaction)", async () => {
-    mockFetch.mockResolvedValueOnce(rpcError(3005, "Invalid transaction"));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    await expect(provider.submitTx(DUMMY_TX_CBOR)).rejects.toThrow();
-  });
-
-  it("throws on HTTP 503", async () => {
-    mockFetch.mockResolvedValueOnce({ ok: false, status: 503, statusText: "Service Unavailable" });
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    await expect(provider.submitTx(DUMMY_TX_CBOR)).rejects.toThrow();
-  });
-});
-
-// ─── E. awaitTx ───────────────────────────────────────────────────────────────
-
-describe("OgmiosLucidProvider — awaitTx()", () => {
-  it("returns true when UTxO with matching txHash found on first poll", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk([makeOgmiosUtxo(DUMMY_TX_HASH, 0)]));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    const result = await provider.awaitTx(DUMMY_TX_HASH, 500);
-
-    expect(result).toBe(true);
-  });
-
-  it("polls queryLedgerState/utxo with the txHash as outputReference", async () => {
-    mockFetch.mockResolvedValueOnce(rpcOk([makeOgmiosUtxo(DUMMY_TX_HASH, 0)]));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    await provider.awaitTx(DUMMY_TX_HASH, 500).catch(() => {});
-
-    if (mockFetch.mock.calls.length > 0) {
-      const body = JSON.parse(mockFetch.mock.calls[0][1].body as string);
-      expect(body.method).toBe("queryLedgerState/utxo");
-      expect(JSON.stringify(body.params)).toContain(DUMMY_TX_HASH);
-    } else {
-      // RED: stub didn't reach fetch
-      expect(mockFetch).toHaveBeenCalled();
-    }
-  });
-});
-
-// ─── F. getDatum ───────────────────────────────────────────────────────────────
-
-describe("OgmiosLucidProvider — getDatum()", () => {
-  it("throws when datum hash cannot be resolved (no inline datum lookup)", async () => {
-    // getDatum is rarely called by lucid; we stub it to throw a descriptive error
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    await expect(
-      provider.getDatum("a".repeat(64)),
-    ).rejects.toThrow();
-  });
-});
-
-// ─── G. Stubbed methods ────────────────────────────────────────────────────────
-
-describe("OgmiosLucidProvider — stubbed methods (NotSupportedInM1F4Error)", () => {
-  it("getDelegation throws NotSupportedInM1F4Error", async () => {
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    await expect(
-      provider.getDelegation("stake_test1up8r5n4v2cqk3c2fqmwepn98a2w0u6fyc8xvzy8qejnkj8sg0wfzv"),
-    ).rejects.toThrow(NotSupportedInM1F4Error);
-  });
-
-  it("getUtxosWithUnit throws NotSupportedInM1F4Error", async () => {
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    await expect(
-      provider.getUtxosWithUnit(DUMMY_ADDRESS, "lovelace"),
-    ).rejects.toThrow(NotSupportedInM1F4Error);
-  });
-
-  it("getUtxoByUnit throws NotSupportedInM1F4Error", async () => {
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    await expect(
-      provider.getUtxoByUnit("policy.asset"),
-    ).rejects.toThrow(NotSupportedInM1F4Error);
-  });
-});
-
-// ─── H. Adversarial ──────────────────────────────────────────────────────────
-
-describe("OgmiosLucidProvider — adversarial responses", () => {
-  it("getProtocolParameters throws on malformed (null) response body", async () => {
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({ jsonrpc: "2.0" }),  // no result
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = mockFetch.mock.calls[0];
+    expect(url).toBe(TEST_URL);
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body)).toEqual({
+      jsonrpc: "2.0",
+      method: "submitTransaction",
+      params: { transaction: { cbor: DUMMY_TX_CBOR } },
+      id: expect.stringMatching(UUID),
     });
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    await expect(provider.getProtocolParameters()).rejects.toThrow();
   });
 
-  it("getUtxos throws on JSON-RPC error response", async () => {
-    mockFetch.mockResolvedValueOnce(rpcError(3001, "queryLedgerState error"));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
-
-    await expect(provider.getUtxos(DUMMY_ADDRESS)).rejects.toThrow();
-  });
-
-  it("submitTx throws on malformed result (missing transaction.id)", async () => {
+  it("throws on a result without transaction.id", async () => {
     mockFetch.mockResolvedValueOnce(rpcOk({ transaction: {} }));
-    const provider = new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch });
 
-    await expect(provider.submitTx(DUMMY_TX_CBOR)).rejects.toThrow();
+    await expect(makeProvider().submitTx(DUMMY_TX_CBOR)).rejects.toThrow(
+      new Error('Ogmios submit malformed response: missing result.transaction.id (got {"transaction":{}})'),
+    );
+  });
+});
+
+describe("OgmiosLucidProvider — submitTx() makes one call, whatever the error", () => {
+  // A submit that got no clear answer may be on chain. A second submit of the same transaction fails with a misleading error, and the
+  // caller would treat a transaction that is on chain as failed. So submitTx never tries again (commit 3259ca9).
+  const sleep = vi.fn(instantSleep);
+  let warn: MockInstance<typeof console.warn>;
+
+  beforeEach(() => {
+    sleep.mockClear();
+    warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  });
+
+  /** One try only: no call to fetch after the first, nothing waited, nothing written. */
+  function expectOneTryOnly() {
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  }
+
+  it.each([
+    ["HTTP 500", HTTP_500, "Ogmios HTTP error: 500 Internal Server Error"],
+    ["a JSON-RPC error in HTTP 200", rpcError(3005, "Invalid transaction"), "Ogmios submit error: Invalid transaction"],
+  ])("after %s, throws the same error as before", async (_label, answer, message) => {
+    mockFetch.mockResolvedValue(answer);
+
+    await expect(
+      new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch, sleep }).submitTx(DUMMY_TX_CBOR),
+    ).rejects.toThrow(new Error(message));
+
+    expectOneTryOnly();
+  });
+
+  it.each([
+    ["a network error", new TypeError("fetch failed")],
+    ["a TimeoutError", timeoutError()],
+  ])("after %s, throws that error", async (_label, error) => {
+    mockFetch.mockRejectedValue(error);
+
+    await expect(
+      new OgmiosLucidProvider({ ogmiosUrl: TEST_URL, fetch: mockFetch, sleep }).submitTx(DUMMY_TX_CBOR),
+    ).rejects.toBe(error);
+
+    expectOneTryOnly();
+  });
+});
+
+// ─── D. The methods that are stubs ─────────────────────────────────────────────
+
+describe("OgmiosLucidProvider — the stubs throw NotSupportedInM1F4Error", () => {
+  it.each([
+    ["getDatum", (provider: OgmiosLucidProvider) => provider.getDatum("a".repeat(64))],
+    [
+      "getDelegation",
+      (provider: OgmiosLucidProvider) => provider.getDelegation("stake_test1up8r5n4v2cqk3c2fqmwepn98a2w0u6fyc8xvzy8qejnkj8sg0wfzv"),
+    ],
+    ["getUtxosWithUnit", (provider: OgmiosLucidProvider) => provider.getUtxosWithUnit(ADDRESS, "lovelace")],
+    ["getUtxoByUnit", (provider: OgmiosLucidProvider) => provider.getUtxoByUnit("policy.asset")],
+  ])("%s", async (_method, call) => {
+    await expect(call(makeProvider())).rejects.toThrow(NotSupportedInM1F4Error);
   });
 });

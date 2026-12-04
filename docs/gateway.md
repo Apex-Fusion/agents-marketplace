@@ -307,6 +307,8 @@ enforcement remains the upstream model server's responsibility.
 
 `OPENAI_RESPONSES_URL` can set an exact native endpoint, such as `https://api.deepseek.com/responses`. `OPENAI_RESPONSES_STREAM_ONLY=1` asks the adapter to collect native SSE even when the marketplace call is buffered. The collector still returns one verified terminal Response to the one-shot settlement flow.
 
+`OPENAI_CHAT_STREAM_ONLY=1` does the same for an explicit Chat Completions upstream that sends its response header only when the answer is complete (Hetzner). The adapter reads the Chat Completions SSE and gives the Response that the buffered call gives: same Items, usage, and status. `OPENAI_CONTEXT_TOKENS` is the context window of the upstream model. With it, an output limit that the buyer or the operator set is capped to the window minus an upper bound of the input, because the provider counts the input against the window and refuses a limit that leaves no room for it. The committed `max_output_tokens` in the receipt stays the value that the gateway committed.
+
 Native OpenRouter, Hugging Face, and DeepSeek templates send `store:false` upstream and replay full Items. They do not depend on provider-side response storage. An omitted buyer or operator control remains omitted upstream; the adapter does not add output, reasoning, or sampling caps that neither side requested.
 
 Production Ollama uses its native `/v1/responses` endpoint through `LLM_BACKEND=openai`. The legacy `LLM_BACKEND=ollama` adapter has the restricted behavior described above. Capability fields, not the provider brand, are authoritative.
@@ -485,6 +487,8 @@ A caller timeout does not release a transaction that is still running.
 | `ONE_SHOT_CONCURRENCY` | `4` | Maximum active paid one-shot jobs per key |
 | `ONE_SHOT_MAX_OUTSTANDING` | `64` | Maximum queued, active, and recovering jobs per key |
 | `ONE_SHOT_QUEUE_TIMEOUT_MS` | `60000` | Maximum wait for admission before funding |
+| `ONE_SHOT_POLL_INTERVAL_MS` | `2000` | Wait between two checks of a running supplier job |
+| `WALLET_CONFIRM_POLL_INTERVAL_MS` | `1000` | Wait between two checks for a submitted wallet transaction |
 
 Queued jobs hold no supplier and spend no funds.
 A full queue returns HTTP 429 with `concurrency_queue_full`.
@@ -493,6 +497,13 @@ Both responses include `Retry-After: 1`.
 A client disconnect cancels an unfunded job.
 A funded job continues to settlement or financial recovery.
 Supplier pins still apply; requests pinned to one supplier wait for that supplier.
+
+The gateway writes one line on stderr for each job that ends with an error:
+`[gateway:one-shot] failed job=… key=… model=… supplier=… state=failed|recovering code=… escrow=…`.
+A job that fails with an error that is not a gateway error also has `error_class=…` and `frame=<file:line>`, the place in the code where the error was made.
+The line has the gateway error code and never the error message, because an upstream or supplier message can quote prompts or generated output.
+Only the message of a wallet transaction guard error is kept (`detail="…"`): it has transaction hashes only.
+The gateway writes no line for `supplier_capacity_timeout`, `concurrency_queue_full` and `request_cancelled`.
 
 ### Financial recovery
 
@@ -507,11 +518,17 @@ The indexer serves `GET /escrows/:ref/lineage` with exact transaction links.
 Settlement does not identify jobs by timestamps or by a lone Submitted output.
 Deploy this indexer endpoint before or with the concurrent gateway.
 
-The indexer resumes from its saved chain checkpoint.
-A rejected checkpoint does not clear its cached history.
-The default watchdog retries that checkpoint instead of falling back to genesis.
+The indexer resumes from its saved chain position.
+It saves the slot and hash of the last 100 applied blocks and sends all of them, newest first, to Ogmios `findIntersection`.
+A rollback of fewer than 100 blocks, also during a disconnect, resumes by itself.
+A rollback removes all state of the rolled-back blocks: events, UTxOs, adverts, escrows and the supplier status of those adverts.
+If the node has none of the saved blocks, the indexer keeps its data and does not fall back to genesis.
+It logs one error that names `RESYNC_FROM_SLOT` and `RESYNC_FROM_BLOCK_HASH`, and asks the node again every 30 seconds.
+To recover, set both variables to a block of the current chain before the logged slot, then restart the indexer.
+`GET /healthz` reports the chain tip from Ogmios (`tip_slot`), `lag_slots`, `follower` and `error`.
+`ok` is false when the follower failed, when the tip report is older than 2 minutes, or when the lag is over `MAX_SYNC_LAG_SLOTS` (default 600).
+The HTTP status stays 200, so monitors must read `ok`.
 Back up the indexer database before a release.
-Investigate repeated checkpoint rejections before changing or rebuilding the database.
 
 After a restart, recovery takes ownership only after the previous owner's
 heartbeat is stale for 60 seconds.
@@ -544,6 +561,10 @@ records zero marketplace cost apart from chain fees.
 The managed demo session controller can close idle or least-recently-used sessions. A parent response then remains valid stored history, but a later continuation opens a new session and replays the chain.
 
 The sweeper is state aware. It reclaims expired Open or Claimed escrows. It retries Accept for Submitted escrows while valid. It never blindly reclaims Submitted state.
+
+Both escrow layouts (identity registry, `docs/IDENTITY_REGISTRY.md` §6, §9.6): the sweeper keeps Accept and Reclaim for legacy escrows until the drain ends. For a new escrow it also reads the agent's record. When the agent is Revoked or Retired, it returns an Open or Claimed escrow with RefundRevoked before `deliver_by`. When the agent is Revoked with `invalid_from` at or before `submitted_at`, it returns a Submitted escrow with RefundRevoked instead of the Accept. One sweep reads the identity address once at most. One-shot recovery applies the same rules and counts a RefundRevoked terminal as a refund. Routing skips adverts whose price and bonds exceed 10,000 AP3X, and from `SWITCH_SLOT` on it uses only new adverts (`agent_id` set). Settings: `IDENTITY_POLICY_ID`, `IDENTITY_ESCROW_REF_UTXO` and `SWITCH_SLOT` (`gateway/.env.example`).
+
+Receipt check before the Accept (`docs/IDENTITY_REGISTRY.md` §6.3): the request paths Accept only after the buyer SDK has checked the receipt, including `agent_did` against the escrow's `agent_id`. The sweeper applies the same check. The chat end keeps the receipt from the supplier's `/v1/chat/end` answer, and the OCR path keeps the receipt that the SDK verified; the key is the receipt hash that Submit writes into the escrow. A chat end whose receipt names another agent records the session as `failed` with `agent_did_mismatch` and no cost. The sweeper does not Accept an escrow whose kept receipt fails the check. It does not Accept a new escrow without a kept receipt either, and the supplier then settles that escrow with Release after the acceptance window. For an invalidated session it first asks the supplier for the end result. One-shot recovery Accepts a new escrow only with the receipt hash that the SDK verified. Legacy escrows without a kept receipt keep the legacy Accept. Kept receipts are deleted after one day.
 
 ## Receipt commitments
 
@@ -622,6 +643,14 @@ before rolling out this API change.
 - `GET /` serves the self-service key and account UI.
 
 Raw API keys are returned once. Withdrawal is the custodial exit path for keys.
+
+`POST /account/withdraw` checks its two fields before it reads the wallet:
+
+- `to_address` must be a bech32 Cardano payment address of the network of the gateway, with a valid checksum and at most 200
+  characters. The prefix is `addr` on the main network (`NETWORK_ID=1`) and `addr_test` on the test network (`NETWORK_ID=0`). Any
+  other text, and an address of the other network, gets `400 invalid_address`.
+- `amount_lovelace` is optional. It must be a positive integer, as a number or as a text of at most 64 characters. Any other value
+  gets `400 invalid_amount`.
 
 ### Operator key inventory
 

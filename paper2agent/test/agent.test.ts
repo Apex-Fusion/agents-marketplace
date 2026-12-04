@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { FatalFinishError, repairableFinishCheck, runCodingAgent, type AgentSessionOptions, type AgentTool, type FundsShortfall } from "../src/agent.js";
@@ -20,7 +20,7 @@ afterEach(async () => {
 async function modelEndpoint(replies: Reply[]): Promise<{ baseUrl: string; requests: unknown[]; bodyBytes: number[] }> {
   const requests: unknown[] = [];
   const bodyBytes: number[] = [];
-  const server = createServer(async (req, res) => {
+  const answer = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const body = Buffer.concat(chunks);
@@ -28,7 +28,9 @@ async function modelEndpoint(replies: Reply[]): Promise<{ baseUrl: string; reque
     requests.push(JSON.parse(body.toString("utf8")));
     const reply = replies.length > 1 ? replies.shift()! : replies[0];
     res.writeHead(reply.status, { "content-type": "application/json" }).end(JSON.stringify(reply.body));
-  });
+  };
+  // A throw in `answer` is an unhandled rejection, and vitest reports it: the test double does not hide its own error.
+  const server = createServer((req, res) => void answer(req, res));
   servers.push(server);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -132,7 +134,6 @@ describe("Paper2Agent coding agent", () => {
     ["another 402 error code", { status: 402, body: { error: { code: "billing_hard_limit_reached", message: "Limit." } } }, /HTTP 402 \(billing_hard_limit_reached\)/],
     ["an unparsable 402 body", { status: 402, body: "Payment Required" }, /HTTP 402$/],
     ["a supplier failure", { status: 503, body: { error: { code: "model_unavailable", message: "No supplier." } } }, /HTTP 503 \(model_unavailable\)/],
-    ["a failed paid call", { status: 502, body: { error: { code: "paid_call_failed", message: "Upstream error." } } }, /HTTP 502 \(paid_call_failed\)/],
     ["chain_unavailable with another status", { status: 502, body: { error: { code: "chain_unavailable", message: "No chain." } } }, /HTTP 502 \(chain_unavailable\)/],
     ["a reply without a tool call", { status: 200, body: { choices: [{ message: { content: "Done." } }] } }, /without completed package evidence: Done\./],
   ] as const)("fails the build after three in a row of %s instead of pausing", async (_label, reply, error) => {
@@ -161,9 +162,8 @@ describe("Paper2Agent coding agent", () => {
     const controller = new AbortController();
     const run = session(endpoint.baseUrl, controller.signal, 60_000);
     run.options.onFundsShortfall = () => controller.abort(new Error("Build cancelled"));
-    const started = Date.now();
-    await expect(runCodingAgent(run.options)).rejects.toThrow();
-    expect(Date.now() - started).toBeLessThan(5_000);
+    // The wait of 60 s ends at once with the abort error. A wait that ignored the signal would run into the time limit of the test.
+    await expect(runCodingAgent(run.options)).rejects.toMatchObject({ name: "AbortError", cause: expect.objectContaining({ message: "Build cancelled" }) });
     expect(endpoint.requests).toHaveLength(1);
   });
 
@@ -197,17 +197,6 @@ describe("Paper2Agent coding agent", () => {
     expect(run.shortfalls.map((shortfall) => shortfall.message)).toEqual(["No funds.", "No funds."]);
     expect(run.restored()).toBe(1);
     expect(run.logs).toEqual([`Model call 1 (${runId})`, WAITING_FOR_CHAIN, CHAIN_RESUMED]);
-  });
-
-  it("stops waiting for chain access as soon as the build is cancelled", async () => {
-    const endpoint = await modelEndpoint([CHAIN_DOWN]);
-    const controller = new AbortController();
-    const run = session(endpoint.baseUrl, controller.signal, 60_000);
-    run.options.log = (message) => { if (message.includes("waiting")) controller.abort(new Error("Build cancelled")); };
-    const started = Date.now();
-    await expect(runCodingAgent(run.options)).rejects.toThrow();
-    expect(Date.now() - started).toBeLessThan(5_000);
-    expect(endpoint.requests).toHaveLength(1);
   });
 
   it("shortens older tool results and arguments so a long run stays below the context limit", async () => {

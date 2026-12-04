@@ -21,9 +21,19 @@ import { JobStore } from "./pdf/summarize-job.js";
 import { PdfJobDb } from "./pdf/job-db.js";
 import { loadPdfCaps } from "./pdf/caps.js";
 import type { WalletKey } from "@marketplace/shared/tx";
+import { startDecoderHealth } from "@marketplace/shared/tx/server";
 
 /** Longest wait at shutdown for background Accepts after in-flight requests end. */
 const SHUTDOWN_DRAIN_MS = 60_000;
+
+/**
+ * The time that a shutdown which the decoder check starts may take: 10 s, the time that Docker gives a stop when a compose file has no
+ * `stop_grace_period`. The check starts a shutdown only when the library cannot decode a known value. The work that is still running
+ * in the buyer (a request that waits for a supplier, a background Accept) needs the library to end well, so a long drain would only
+ * delay the restart. A stop that Docker starts keeps the 330 s of `deploy/mainnet/docker-compose.buyer.yml`.
+ * (tests/unit/decoder-stop-limits.test.ts reads the compose file.)
+ */
+export const DECODER_STOP_LIMIT_MS = 10_000;
 
 // Wire ed25519 sha512 hook (idempotent — same as receipt/sign.ts).
 ed.etc.sha512Sync = (...messages: Uint8Array[]): Uint8Array => {
@@ -67,7 +77,13 @@ export function deriveWalletKey(privHex: string, networkId: 0 | 1): WalletKey {
   };
 }
 
-export async function runMain(env: Record<string, string | undefined>): Promise<void> {
+/**
+ * `startHealth` starts the check of the decoder library. The buyer loads the library, so it always runs it. A test passes a stand-in.
+ */
+export async function runMain(
+  env: Record<string, string | undefined>,
+  startHealth: typeof startDecoderHealth = startDecoderHealth,
+): Promise<void> {
   const config = loadConfig(env);
   const walletKey = deriveWalletKey(config.privKeyHex, config.networkId);
 
@@ -79,6 +95,7 @@ export async function runMain(env: Record<string, string | undefined>): Promise<
     walletKey,
     networkParams: { networkId: config.networkId },
     historyStore: new MemoryTaskHistoryStore(),
+    switchSlot: config.switchSlot,
   });
 
   const distPath = resolve(process.cwd(), "buyer/dist");
@@ -176,24 +193,41 @@ export async function runMain(env: Record<string, string | undefined>): Promise<
     console.log(`[buyer] listening on :${config.port}, indexer=${config.indexerUrl}`);
   });
 
+  let stopping = false;
+  let exitCode = 0;
   const shutdown = (): void => {
+    if (stopping) return;
+    stopping = true;
     // eslint-disable-next-line no-console
     console.log("[buyer] shutting down...");
     // In-flight requests end first, then background Accepts, for at most SHUTDOWN_DRAIN_MS.
     server.close(() => {
-      void Promise.race([Promise.allSettled([...backgroundTasks]), delay(SHUTDOWN_DRAIN_MS)])
-        .then(() => process.exit(0));
+      void Promise.race([Promise.allSettled(backgroundTasks), delay(SHUTDOWN_DRAIN_MS)])
+        .then(() => process.exit(exitCode));
     });
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
+  // When the decoder library cannot decode, the process takes the path of a SIGTERM and ends with code 1, so that Docker starts it
+  // again. A SIGTERM that came first keeps its own exit code.
+  startHealth({
+    server,
+    stopLimitMs: DECODER_STOP_LIMIT_MS,
+    stop: (code) => {
+      if (stopping) return false;
+      exitCode = code;
+      shutdown();
+      return true;
+    },
+  });
 }
 
-// Boot only when invoked directly (not when imported by tests).
+// Boot only when invoked directly (not when imported by tests): from the source through tsx, or from the bundle that
+// scripts/ci/build-service.mjs writes to buyer/dist-server/ (the image).
 const invokedDirectly =
   typeof process !== "undefined" &&
   process.argv?.[1] !== undefined &&
-  /buyer\/(src|dist)\/index\.(t|j)s$/.test(process.argv[1]);
+  /buyer\/(src|dist-server)\/index\.(t|j)s$/.test(process.argv[1]);
 
 if (invokedDirectly) {
   runMain(process.env).catch((err) => {

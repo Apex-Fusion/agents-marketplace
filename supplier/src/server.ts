@@ -29,6 +29,11 @@
  * references (`ollama.callOllama` via the imported namespace; `deps.chain`
  * via the closure) rather than top-level destructuring. That keeps
  * vi.stubGlobal("fetch") and vi.spyOn(chain, "submitTx") effective.
+ *
+ * Both escrow layouts (Part 2 §9.6): a new (16-field) escrow must name this
+ * supplier's agent (identity/agent.ts). Claim and Submit of a new escrow read
+ * the agent's record, and its receipt carries agent_did. GET /capability
+ * shows the agent (agent_id, agent_did) for receipt verifiers (§6.3).
  */
 
 import express, { type Application, type Request, type Response, type NextFunction } from "express";
@@ -36,8 +41,8 @@ import { createHash } from "crypto";
 import { existsSync } from "node:fs";
 
 import type { ChainProvider, OutputReference, Utxo } from "@marketplace/shared/chain";
-import { decodeAdvertDatum, decodeEscrowDatum, canonicalize } from "@marketplace/shared/cbor";
-import type { AdvertDatum, EscrowDatum } from "@marketplace/shared/cbor";
+import { canonicalize, type AdvertDatum, type EscrowDatum, type IdentityAdvertDatum } from "@marketplace/shared/cbor";
+import { vectorDid } from "@marketplace/shared/identity";
 import type { WalletKey } from "@marketplace/shared/tx";
 import {
   buildClaimTx,
@@ -74,6 +79,7 @@ import { healthzRouter } from "./routes/healthz.js";
 import { triggerOnFailureConsolidate } from "./walletHealth.js";
 import {
   buyerBusyMessage,
+  buyerGuardApplies,
   escrowScanAddress,
   findAcceptableJobOfBuyer,
   retryAfterSeconds,
@@ -84,6 +90,10 @@ import { formatUsdNanos } from "./reseller/money.js";
 import { renderResellerDashboardPage } from "./reseller/dashboardPage.js";
 import type { Paper2AgentRuntime } from "./paper2agent/runtime.js";
 import { paper2AgentRoutes } from "./paper2agent/routes.js";
+import {
+  decodeAdvert, decodeEscrow, identityOptions, identityRefusal, newEscrowRefusal, ownAgentId, supplierIdentity,
+  type SupplierIdentity,
+} from "./identity/agent.js";
 
 export interface SupplierDeps {
   chain: ChainProvider;
@@ -97,11 +107,12 @@ export interface SupplierDeps {
   /** Optional balance-aware resale runtime. Absent for every legacy supplier. */
   reseller?: ResellerRuntime;
   paper2agent?: Paper2AgentRuntime;
+  /** Optional: defaults to the chain record lookup and the env identity blueprint. */
+  identity?: SupplierIdentity;
 }
 
 const ESCROW_REF_RE = /^[0-9a-fA-F]{64}#(?:0|[1-9]\d*)$/;
 const UUID_V4_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$/;
-const DRAIN_MARKER_PATH = "/dev/shm/marketplace-draining";
 const RESPONSE_REQUEST_FIELDS: Record<string, true> = {
   input: true,
   instructions: true,
@@ -125,8 +136,11 @@ function parseEscrowRef(ref: string): OutputReference | null {
   return { txHash: ref.slice(0, idx), index: Number(ref.slice(idx + 1)) };
 }
 
-/** Another escrow of this buyer that can still be Accepted (buyerGuard.ts), or null. */
-function acceptableJobOfBuyer(
+/**
+ * Another legacy escrow of this buyer that can still be Accepted
+ * (buyerGuard.ts), or null. Always null for a new (16-field) escrow.
+ */
+async function acceptableJobOfBuyer(
   deps: ResolvedDeps,
   escrowUtxo: Utxo,
   escrowRef: OutputReference,
@@ -134,6 +148,7 @@ function acceptableJobOfBuyer(
   isLive: boolean,
   nowMs: number,
 ): Promise<AcceptableJob | null> {
+  if (!buyerGuardApplies(escrowDatum)) return null;
   return findAcceptableJobOfBuyer({
     chain: deps.chain,
     escrowAddress: escrowScanAddress(isLive, deps.config.networkId, escrowUtxo),
@@ -164,6 +179,21 @@ function jsonError(
     .json({ reason, message, ...(param === undefined ? {} : { param }), error });
 }
 
+const STACK_FRAME_RE = /^\s+at .*?([^\s()]+:\d+):\d+\)?$/;
+
+/**
+ * `file:line` of the first stack frame that has a source location. The stack starts
+ * with "Name: message" and the message can have several lines: they are skipped.
+ */
+function topFrame(err: unknown): string {
+  if (!(err instanceof Error) || typeof err.stack !== "string") return "unknown";
+  for (const line of err.stack.split("\n").slice(String(err.message).split("\n").length)) {
+    const location = line.length <= 1_000 ? STACK_FRAME_RE.exec(line) : null;
+    if (location) return location[1];
+  }
+  return "unknown";
+}
+
 // ─── /capability ───────────────────────────────────────────────────────────
 
 interface ResolvedDeps {
@@ -175,13 +205,14 @@ interface ResolvedDeps {
   chatSessions: ChatSessionStore;
   reseller?: ResellerRuntime;
   paper2agent?: Paper2AgentRuntime;
+  identity: SupplierIdentity;
 }
 
 function makeCapabilityHandler(deps: ResolvedDeps) {
   return async (_req: Request, res: Response, next: NextFunction) => {
     try {
       res.setHeader("Cache-Control", "no-store");
-      if (existsSync(DRAIN_MARKER_PATH)) {
+      if (existsSync(deps.config.drainMarkerPath)) {
         return jsonError(res, 503, "supplier_draining", "supplier is draining");
       }
 
@@ -190,9 +221,9 @@ function makeCapabilityHandler(deps: ResolvedDeps) {
         return jsonError(res, 503, "advert_unavailable", "advert UTxO not found on chain");
       }
 
-      let datum: AdvertDatum;
+      let datum: AdvertDatum | IdentityAdvertDatum;
       try {
-        datum = decodeAdvertDatum(utxo.datumHex);
+        datum = decodeAdvert(utxo.datumHex).datum;
       } catch (err) {
         return jsonError(res, 503, "advert_decode_failed",
           `unable to decode advert datum: ${(err as Error).message}`);
@@ -204,6 +235,12 @@ function makeCapabilityHandler(deps: ResolvedDeps) {
       }
 
       if (deps.paper2agent) datum = await deps.paper2agent.advert();
+      let agentId: string | null;
+      try {
+        agentId = ownAgentId(deps.config.agentId, datum);
+      } catch (err) {
+        return jsonError(res, 503, "agent_mismatch", (err as Error).message);
+      }
       const advertRefStr = `${deps.config.advertRef.txHash}#${deps.config.advertRef.index}`;
       const llmCapability =
         deps.config.capabilityKind === "chat" ||
@@ -217,6 +254,8 @@ function makeCapabilityHandler(deps: ResolvedDeps) {
         advert_ref: advertRefStr,
         supplier_pkh: datum.supplier_pkh,
         pub_key_hex: deps.supplierKey.pubKeyHex,
+        agent_id: agentId,
+        agent_did: agentId === null ? null : vectorDid(agentId),
         ...(deps.paper2agent ? { paper2agent: {
           manifest: deps.paper2agent.manifest, manifest_hash: deps.paper2agent.manifestHash,
         } } : {}),
@@ -278,24 +317,29 @@ interface ResponsesBody extends Partial<ResponseRequest> {
 }
 
 type AdvertResult =
-  | { datum: AdvertDatum }
+  | { datum: AdvertDatum | IdentityAdvertDatum; agentId: string | null }
   | { error: { status: number; reason: string; message: string } };
 
+/** The configured advert (either layout) and the supplier's own agent. */
 async function fetchActiveAdvert(deps: ResolvedDeps): Promise<AdvertResult> {
   const utxo = await deps.chain.queryUtxo(deps.config.advertRef);
   if (utxo === null || !utxo.datumHex) {
     return { error: { status: 503, reason: "advert_unavailable", message: "advert UTxO missing on chain" } };
   }
-  let datum: AdvertDatum;
+  let datum: AdvertDatum | IdentityAdvertDatum;
   try {
-    datum = decodeAdvertDatum(utxo.datumHex);
+    datum = decodeAdvert(utxo.datumHex).datum;
   } catch (err) {
     return { error: { status: 503, reason: "advert_decode_failed", message: (err as Error).message } };
   }
   if (datum.status !== "Active") {
     return { error: { status: 503, reason: "advert_not_active", message: `advert status=${datum.status}` } };
   }
-  return { datum };
+  try {
+    return { datum, agentId: ownAgentId(deps.config.agentId, datum) };
+  } catch (err) {
+    return { error: { status: 503, reason: "agent_mismatch", message: (err as Error).message } };
+  }
 }
 
 function makeChatHandler(deps: ResolvedDeps) {
@@ -306,7 +350,7 @@ function makeChatHandler(deps: ResolvedDeps) {
     let evidenceRecorded = false;
     let evidenceEscrowRef: string | null = null;
     try {
-      if (existsSync(DRAIN_MARKER_PATH)) {
+      if (existsSync(deps.config.drainMarkerPath)) {
         return jsonError(res, 503, "supplier_draining", "supplier is draining");
       }
       // ── 1. Header validation ──────────────────────────────────────────
@@ -429,7 +473,7 @@ function makeChatHandler(deps: ResolvedDeps) {
       }
       let escrowDatum: EscrowDatum;
       try {
-        escrowDatum = decodeEscrowDatum(escrowUtxo.datumHex);
+        escrowDatum = decodeEscrow(escrowUtxo.datumHex).datum;
       } catch (err) {
         return jsonError(res, 404, "escrow_decode_failed", (err as Error).message);
       }
@@ -447,6 +491,8 @@ function makeChatHandler(deps: ResolvedDeps) {
         return jsonError(res, 409, "capability_mismatch",
           `escrow capability ${escrowDatum.capability_id} != advert ${advert.capability_id}`);
       }
+      const agentRefusal = newEscrowRefusal(escrowDatum, escrowUtxo.lovelace, advertResult.agentId, deps.identity);
+      if (agentRefusal) return jsonError(res, agentRefusal.status, agentRefusal.reason, agentRefusal.message);
 
       // ── 6. Hash checks ───────────────────────────────────────────────
       const expectedRequestSpecHash = sha256Hex(canonicalize({
@@ -545,6 +591,7 @@ function makeChatHandler(deps: ResolvedDeps) {
             chain: deps.chain,
             supplierKey: deps.supplierKey,
             escrowRef,
+            ...identityOptions(escrowDatum, deps.identity),
           });
         } catch (err) {
           return { kind: "build_failed" as const, err };
@@ -561,9 +608,11 @@ function makeChatHandler(deps: ResolvedDeps) {
         await deps.reseller.recordFailed(escrowRefStr, reason).catch(() => undefined);
       };
       if (claimOutcome.kind === "build_failed") {
-        await failEvidence("claim_submit_failed");
+        const refusal = identityRefusal(claimOutcome.err);
+        await failEvidence(refusal?.reason ?? "claim_submit_failed");
         deps.state.release(escrowRefStr);
         acquiredRef = null;
+        if (refusal) return jsonError(res, refusal.status, refusal.reason, refusal.message);
         // Backstop the periodic wallet-health ticker: most Claim build failures
         // we see in practice are wallet-shape problems (fragmentation, dust).
         // Fire-and-forget a debounced consolidate so the NEXT buyer retry
@@ -628,6 +677,7 @@ function makeChatHandler(deps: ResolvedDeps) {
           supplierKey: deps.supplierKey,
           jobs: deps.jobs,
           reseller: deps.reseller,
+          identity: deps.identity,
         },
         jobId,
         escrowRef: escrowRefStr,
@@ -778,7 +828,7 @@ function makeTtsHandler(deps: ResolvedDeps) {
       }
       let escrowDatum: EscrowDatum;
       try {
-        escrowDatum = decodeEscrowDatum(escrowUtxo.datumHex);
+        escrowDatum = decodeEscrow(escrowUtxo.datumHex).datum;
       } catch (err) {
         return jsonError(res, 404, "escrow_decode_failed", (err as Error).message);
       }
@@ -796,6 +846,8 @@ function makeTtsHandler(deps: ResolvedDeps) {
         return jsonError(res, 409, "capability_mismatch",
           `escrow capability ${escrowDatum.capability_id} != advert ${advert.capability_id}`);
       }
+      const agentRefusal = newEscrowRefusal(escrowDatum, escrowUtxo.lovelace, advertResult.agentId, deps.identity);
+      if (agentRefusal) return jsonError(res, agentRefusal.status, agentRefusal.reason, agentRefusal.message);
 
       // ── 6. Hash checks ──────────────────────────────────────────────
       const expectedRequestSpecHash = sha256Hex(canonicalize({
@@ -852,6 +904,7 @@ function makeTtsHandler(deps: ResolvedDeps) {
             chain: deps.chain,
             supplierKey: deps.supplierKey,
             escrowRef,
+            ...identityOptions(escrowDatum, deps.identity),
           });
         } catch (err) {
           return { kind: "build_failed" as const, err };
@@ -866,6 +919,8 @@ function makeTtsHandler(deps: ResolvedDeps) {
       if (claimOutcome.kind === "build_failed") {
         deps.state.release(escrowRefStr);
         acquiredRef = null;
+        const refusal = identityRefusal(claimOutcome.err);
+        if (refusal) return jsonError(res, refusal.status, refusal.reason, refusal.message);
         return jsonError(res, 503, "chain_submit_failed",
           `Claim tx submit failed: ${(claimOutcome.err as Error).message}`);
       }
@@ -892,6 +947,7 @@ function makeTtsHandler(deps: ResolvedDeps) {
           config: deps.config,
           supplierKey: deps.supplierKey,
           jobs: deps.jobs,
+          identity: deps.identity,
         },
         jobId,
         escrowRef: escrowRefStr,
@@ -1039,7 +1095,7 @@ function makeOcrHandler(deps: ResolvedDeps) {
       }
       let escrowDatum: EscrowDatum;
       try {
-        escrowDatum = decodeEscrowDatum(escrowUtxo.datumHex);
+        escrowDatum = decodeEscrow(escrowUtxo.datumHex).datum;
       } catch (err) {
         return jsonError(res, 404, "escrow_decode_failed", (err as Error).message);
       }
@@ -1057,6 +1113,8 @@ function makeOcrHandler(deps: ResolvedDeps) {
         return jsonError(res, 409, "capability_mismatch",
           `escrow capability ${escrowDatum.capability_id} != advert ${advert.capability_id}`);
       }
+      const agentRefusal = newEscrowRefusal(escrowDatum, escrowUtxo.lovelace, advertResult.agentId, deps.identity);
+      if (agentRefusal) return jsonError(res, agentRefusal.status, agentRefusal.reason, agentRefusal.message);
 
       // ── 6. Hash checks ──────────────────────────────────────────────
       const expectedRequestSpecHash = sha256Hex(canonicalize({
@@ -1155,6 +1213,7 @@ function makeOcrHandler(deps: ResolvedDeps) {
             chain: deps.chain,
             supplierKey: deps.supplierKey,
             escrowRef,
+            ...identityOptions(escrowDatum, deps.identity),
           });
         } catch (err) {
           return { kind: "build_failed" as const, err };
@@ -1169,6 +1228,8 @@ function makeOcrHandler(deps: ResolvedDeps) {
       if (claimOutcome.kind === "build_failed") {
         deps.state.release(escrowRefStr);
         acquiredRef = null;
+        const refusal = identityRefusal(claimOutcome.err);
+        if (refusal) return jsonError(res, refusal.status, refusal.reason, refusal.message);
         triggerOnFailureConsolidate({
           chain: deps.chain,
           state: deps.state,
@@ -1200,6 +1261,7 @@ function makeOcrHandler(deps: ResolvedDeps) {
           config: deps.config,
           supplierKey: deps.supplierKey,
           jobs: deps.jobs,
+          identity: deps.identity,
         },
         jobId,
         escrowRef: escrowRefStr,
@@ -1295,6 +1357,7 @@ function makeChatSessionHandlers(deps: ResolvedDeps) {
     supplierKey: deps.supplierKey,
     jobs: deps.jobs,
     sessions: deps.chatSessions,
+    identity: deps.identity,
   };
 
   function armIdleTimer(record: ChatSessionRecord): void {
@@ -1321,7 +1384,7 @@ function makeChatSessionHandlers(deps: ResolvedDeps) {
     // record takes ownership) — the catch-all only releases its own.
     let acquiredRef: string | null = null;
     try {
-      if (existsSync(DRAIN_MARKER_PATH)) {
+      if (existsSync(deps.config.drainMarkerPath)) {
         return jsonError(res, 503, "supplier_draining", "supplier is draining");
       }
       // ── 1. Header ───────────────────────────────────────────────────
@@ -1366,7 +1429,7 @@ function makeChatSessionHandlers(deps: ResolvedDeps) {
       }
       let escrowDatum: EscrowDatum;
       try {
-        escrowDatum = decodeEscrowDatum(escrowUtxo.datumHex);
+        escrowDatum = decodeEscrow(escrowUtxo.datumHex).datum;
       } catch (err) {
         return jsonError(res, 404, "escrow_decode_failed", (err as Error).message);
       }
@@ -1382,6 +1445,8 @@ function makeChatSessionHandlers(deps: ResolvedDeps) {
         return jsonError(res, 409, "capability_mismatch",
           `escrow capability ${escrowDatum.capability_id} != advert ${advert.capability_id}`);
       }
+      const agentRefusal = newEscrowRefusal(escrowDatum, escrowUtxo.lovelace, advertResult.agentId, deps.identity);
+      if (agentRefusal) return jsonError(res, agentRefusal.status, agentRefusal.reason, agentRefusal.message);
 
       // ── 6. Hash checks (request spec + session-init prompt) ──────────
       const expectedRequestSpecHash = sha256Hex(canonicalize({
@@ -1439,7 +1504,9 @@ function makeChatSessionHandlers(deps: ResolvedDeps) {
         if (blocking) return { kind: "buyer_busy" as const, blocking };
         let built;
         try {
-          built = await buildClaimTx({ chain: deps.chain, supplierKey: deps.supplierKey, escrowRef });
+          built = await buildClaimTx({
+            chain: deps.chain, supplierKey: deps.supplierKey, escrowRef, ...identityOptions(escrowDatum, deps.identity),
+          });
         } catch (err) {
           return { kind: "build_failed" as const, err };
         }
@@ -1458,6 +1525,8 @@ function makeChatSessionHandlers(deps: ResolvedDeps) {
       if (claimOutcome.kind === "build_failed") {
         deps.state.release(escrowRefStr);
         acquiredRef = null;
+        const refusal = identityRefusal(claimOutcome.err);
+        if (refusal) return jsonError(res, refusal.status, refusal.reason, refusal.message);
         triggerOnFailureConsolidate({ chain: deps.chain, state: deps.state, supplierKey: deps.supplierKey });
         return jsonError(res, 503, "chain_submit_failed", `Claim tx submit failed: ${(claimOutcome.err as Error).message}`);
       }
@@ -1600,6 +1669,7 @@ function makeChatSessionHandlers(deps: ResolvedDeps) {
             baseUrl: deps.config.openaiBaseUrl,
             responsesUrl: deps.config.openaiResponsesUrl || undefined,
             responsesStreamOnly: deps.config.openaiResponsesStreamOnly,
+            contextTokens: deps.config.openaiContextTokens || undefined,
             upstreamApi: deps.config.openaiUpstreamApi,
             model: deps.config.openaiModelOverride || record.advert.model,
             ...turnRequest,
@@ -1693,6 +1763,7 @@ export function createApp(deps: SupplierDeps): Application {
     chatSessions: deps.chatSessions ?? new ChatSessionStore(),
     reseller: deps.reseller,
     paper2agent: deps.paper2agent,
+    identity: deps.identity ?? supplierIdentity(deps.chain, deps.config.networkId),
   };
   if (resolved.config.capabilityKind === "paper2agent" && !resolved.paper2agent) {
     throw new Error("Paper2Agent runtime must be initialized before serving requests");
@@ -1775,8 +1846,14 @@ export function createApp(deps: SupplierDeps): Application {
   }
 
   // Centralised error handler (4 args required by Express).
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     void _next;
+    // Class and top frame only. The message can quote the request body (a JSON parse
+    // error does) or backend output, and the log must not keep prompts or answers.
+    console.error(
+      `[internal_error] method=${req.method} path=${req.path} ` +
+      `error_class=${err instanceof Error ? err.constructor.name : typeof err} frame=${topFrame(err)}`,
+    );
     const message = err instanceof Error ? err.message : String(err);
     if (!res.headersSent) {
       res.status(500).json({

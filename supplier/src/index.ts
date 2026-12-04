@@ -22,16 +22,29 @@ import { JobStore } from "./jobs.js";
 import { createApp, type SupplierDeps } from "./server.js";
 import { buildChainProvider } from "./chain.js";
 import { startWalletHealthTicker } from "./walletHealth.js";
-import { decodeAdvertDatum } from "@marketplace/shared/cbor";
+import { decodeAdvert, ownAgentId, supplierIdentity } from "./identity/agent.js";
 import { BOUNDED_INPUT_DETAIL_MARKER } from "@marketplace/shared/tx";
 import { OpenRouterCapacityProvider } from "./reseller/openRouterCapacity.js";
 import { CapacityGate } from "./reseller/capacityGate.js";
 import { ResellerEvidenceStore } from "./reseller/evidenceStore.js";
 import { ResellerRuntime } from "./reseller/runtime.js";
+import { startDecoderHealth } from "@marketplace/shared/tx/server";
 import { deriveSupplierKey } from "./paper2agent/identity.js";
 import { Paper2AgentRuntime } from "./paper2agent/runtime.js";
 
-async function main(): Promise<void> {
+/**
+ * The time that a shutdown which the decoder check starts may take: 10 s, the time that Docker gives a stop when a compose file has no
+ * `stop_grace_period` (`deploy/mainnet/docker-compose.supplier.yml` has none). The check starts a shutdown only when the library cannot
+ * decode a known value. The work that is still running in the supplier needs the library to end well, so a long drain would only delay
+ * the restart. (tests/unit/decoder-stop-limits.test.ts reads the compose file.)
+ */
+export const DECODER_STOP_LIMIT_MS = 10_000;
+
+/**
+ * `startHealth` starts the check of the decoder library. The supplier loads the library, so it always runs it (also as a child of
+ * the Paper2Agent publisher, which starts this entry point). A test passes a stand-in.
+ */
+async function main(startHealth: typeof startDecoderHealth = startDecoderHealth): Promise<void> {
   const cfg = loadConfig(process.env);
 
   // Tool suppliers bind the actual signing key to every advertised identity.
@@ -59,12 +72,15 @@ async function main(): Promise<void> {
   // M1-F-2: provider selection is driven by cfg.liveChain (LIVE_CHAIN=1).
   // ReadOnly is the safe default; live mode is explicit opt-in.
   const chain = buildChainProvider(cfg);
+  // Record lookup and identity blueprint for new escrows; the blueprint loads on first use.
+  const identity = supplierIdentity(chain, cfg.networkId);
   // chat-session kind serves N concurrent sessions; one-shot kinds stay 1.
   const state = new SupplierState(cfg.capabilityKind === "chat-session" ? cfg.maxChatSessions : 1);
   const jobs = new JobStore();
   const paper2agent = cfg.capabilityKind === "paper2agent"
     ? await Paper2AgentRuntime.create({ chain, state, supplierKey, networkId: cfg.networkId,
-      advertRef: cfg.advertRef, config: cfg.paper2agent!, buyerGuardExemptPkhs: cfg.buyerGuardExemptPkhs })
+      advertRef: cfg.advertRef, config: cfg.paper2agent!, agentId: cfg.agentId, identity,
+      drainMarkerPath: cfg.drainMarkerPath, buyerGuardExemptPkhs: cfg.buyerGuardExemptPkhs })
     : undefined;
   let reseller: ResellerRuntime | undefined;
   if (cfg.reseller) {
@@ -72,7 +88,9 @@ async function main(): Promise<void> {
     if (!advertUtxo?.datumHex) {
       throw new Error("reseller boot: configured advert UTxO is unavailable");
     }
-    const advert = decodeAdvertDatum(advertUtxo.datumHex);
+    const advert = decodeAdvert(advertUtxo.datumHex).datum;
+    // Throws when AGENT_ID and a new advert name different agents.
+    ownAgentId(cfg.agentId, advert);
     if (advert.status !== "Active") {
       throw new Error(`reseller boot: advert status is ${advert.status}`);
     }
@@ -134,6 +152,7 @@ async function main(): Promise<void> {
     jobs,
     reseller,
     paper2agent,
+    identity,
   };
   const app = createApp(deps);
 
@@ -165,7 +184,11 @@ async function main(): Promise<void> {
         )
       : null;
 
+  let stopping = false;
+  let exitCode = 0;
   const shutdown = (signal: string) => {
+    if (stopping) return;
+    stopping = true;
     // eslint-disable-next-line no-console
     console.log(`received ${signal}, shutting down`);
     clearInterval(evictInterval);
@@ -174,17 +197,29 @@ async function main(): Promise<void> {
     const runtimeCleanup = Promise.all([reseller?.close(), paper2agent?.close()])
       .then(() => 0, () => 1);
     server.close(() => {
-      void runtimeCleanup.then((code) => process.exit(code));
+      void runtimeCleanup.then((code) => process.exit(exitCode === 0 ? code : exitCode));
     });
     setTimeout(() => process.exit(1), 5_000).unref();
   };
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
+  // When the decoder library cannot decode, the process takes the path of a SIGTERM and ends with code 1, so that Docker starts it
+  // again. A SIGTERM that came first keeps its own exit code. (The shutdown above also ends itself after 5 s, which is inside the limit.)
+  startHealth({
+    server,
+    stopLimitMs: DECODER_STOP_LIMIT_MS,
+    stop: (code) => {
+      if (stopping) return false;
+      exitCode = code;
+      shutdown("the decoder check");
+      return true;
+    },
+  });
 }
 
 // Only run when executed directly (not when imported by tests).
 const isDirectRun = process.argv[1]?.endsWith("supplier/src/index.ts")
-  || process.argv[1]?.endsWith("supplier/dist/index.js");
+  || process.argv[1]?.endsWith("supplier/dist-server/index.js");
 if (isDirectRun) {
   main().catch((err) => {
     // eslint-disable-next-line no-console

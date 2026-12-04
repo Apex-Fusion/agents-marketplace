@@ -21,10 +21,12 @@
  *   SIGNUP_RATE_MAX / SIGNUP_RATE_WINDOW_MS  — per-IP signup limiter.
  *   KEY_RATE_MAX / KEY_RATE_WINDOW_MS        — per-key request limiter.
  *   SWEEPER_INTERVAL_MS / WALLET_HEALTH_INTERVAL_MS — background tick cadences.
+ *   WALLET_CONFIRM_POLL_INTERVAL_MS — wait between two checks for a submitted wallet transaction (default 1000).
  *   SDK_REGISTRY_MAX    — max cached per-key Marketplace instances (LRU).
  *   ONE_SHOT_CONCURRENCY — active paid LLM jobs per key (default 4).
  *   ONE_SHOT_MAX_OUTSTANDING — active + queued + recovering jobs per key (default 64).
  *   ONE_SHOT_QUEUE_TIMEOUT_MS — wait for admission before spending (default 60000).
+ *   ONE_SHOT_POLL_INTERVAL_MS — wait between two polls of a running supplier job (default 2000).
  *   MCP_IP_RATE_MAX / MCP_IP_RATE_WINDOW_MS — public /mcp requests per IP (default 120/min).
  *   MCP_CALL_IP_RATE_MAX / MCP_CALL_IP_RATE_WINDOW_MS — tools/call per IP (default 20/min).
  *   MCP_CALL_IP_CONCURRENCY — tools/call in flight per IP (default 1).
@@ -41,11 +43,29 @@
  *                         call the gateway cross-origin (e.g. the marketplace
  *                         frontend's "Generate API key" page). Default empty =
  *                         CORS off (no Access-Control-* headers emitted).
+ *
+ * Identity registry (Part 2 §6, §9.6). Values are published at the identity
+ * deployment; unset means the state before it (legacy escrows only):
+ *   IDENTITY_POLICY_ID  — identity registry policy ID, 56 lowercase hex. The
+ *                         escrow builders read it from the environment to
+ *                         settle new (16-field) escrows, and the sweeper reads
+ *                         agent records at its address for RefundRevoked.
+ *   IDENTITY_ESCROW_REF_UTXO — "<txHash>#<index>" of the new escrow reference
+ *                         script, read by the escrow builders (unset: the
+ *                         script goes inline). ESCROW_REF_UTXO stays for the
+ *                         legacy escrows of the drain.
+ *   SWITCH_SLOT         — escrow switch slot, the same value as the indexer's.
+ *                         From this chain slot on, the gateway routes only
+ *                         new adverts (agent_id set) and the buyer SDK posts
+ *                         only new escrows.
  */
 
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const POS_INT_RE = /^[1-9]\d*$/;
 const PKH_RE = /^[0-9a-fA-F]{56}$/;
+/** The shared blueprint loader accepts only lowercase hex (loadIdentityBlueprint). */
+const POLICY_ID_RE = /^[0-9a-f]{56}$/;
+const SLOT_RE = /^(0|[1-9]\d*)$/;
 
 export interface GatewayConfig {
   masterKeyHex: string;
@@ -70,10 +90,14 @@ export interface GatewayConfig {
    * Must agree with the suppliers' CHAT_SETTLE_MODE. */
   chatSettleMode: "full" | "ticket";
   walletHealthIntervalMs: number;
+  /** Wait (ms) between two checks for a submitted wallet transaction. */
+  walletConfirmPollIntervalMs: number;
   sdkRegistryMax: number;
   oneShotConcurrency: number;
   oneShotMaxOutstanding: number;
   oneShotQueueTimeoutMs: number;
+  /** Wait (ms) between two polls of a running supplier job. The buyer SDK has the same default. */
+  oneShotPollIntervalMs: number;
   mcpIpRate: { max: number; windowMs: number };
   mcpCallIpRate: { max: number; windowMs: number };
   mcpCallIpConcurrency: number;
@@ -90,6 +114,10 @@ export interface GatewayConfig {
   ocrCapabilityId: string;
   /** Seller preferred for matching one-shot models. Other suppliers remain fallback. */
   preferredSupplierPkh?: string;
+  /** Identity registry policy ID (56 lowercase hex); null before the identity deployment. */
+  identityPolicyId: string | null;
+  /** Escrow switch slot (Part 2 §9.6); null while no switch is set. */
+  switchSlot: number | null;
 }
 
 function requireField(env: Record<string, string | undefined>, name: string): string {
@@ -136,6 +164,25 @@ function paper2AgentToolEndpointPrefix(raw: string): string | undefined {
     throw new Error("loadConfig: PAPER2AGENT_PUBLISHER_PUBLIC_URL must be an http(s) URL without credentials, query or fragment");
   }
   return `${url.href.replace(/\/+$/, "")}/tools/`;
+}
+
+/** The identity registry policy ID, or null when unset. Not trimmed: the escrow builders read the raw variable. */
+function identityPolicyId(env: Record<string, string | undefined>): string | null {
+  const v = env.IDENTITY_POLICY_ID;
+  if (v === undefined || v === "") return null;
+  if (!POLICY_ID_RE.test(v)) {
+    throw new Error("loadConfig: IDENTITY_POLICY_ID must be 56 lowercase hex characters (the identity registry policy ID)");
+  }
+  return v;
+}
+
+function switchSlot(env: Record<string, string | undefined>): number | null {
+  const v = env.SWITCH_SLOT;
+  if (v === undefined || v === "") return null;
+  if (!SLOT_RE.test(v) || !Number.isSafeInteger(Number(v))) {
+    throw new Error("loadConfig: SWITCH_SLOT must be a non-negative integer slot number");
+  }
+  return Number(v);
 }
 
 export function loadConfig(env: Record<string, string | undefined>): GatewayConfig {
@@ -215,10 +262,12 @@ export function loadConfig(env: Record<string, string | undefined>): GatewayConf
     demoSessionIdleMs: posInt(env, "DEMO_SESSION_IDLE_MS", 3 * 60 * 1000),
     chatSettleMode: chatSettleMode(env),
     walletHealthIntervalMs: posInt(env, "WALLET_HEALTH_INTERVAL_MS", 10 * 60 * 1000),
+    walletConfirmPollIntervalMs: posInt(env, "WALLET_CONFIRM_POLL_INTERVAL_MS", 1_000),
     sdkRegistryMax: posInt(env, "SDK_REGISTRY_MAX", 500),
     oneShotConcurrency: posInt(env, "ONE_SHOT_CONCURRENCY", 4),
     oneShotMaxOutstanding: posInt(env, "ONE_SHOT_MAX_OUTSTANDING", 64),
     oneShotQueueTimeoutMs: posInt(env, "ONE_SHOT_QUEUE_TIMEOUT_MS", 60_000),
+    oneShotPollIntervalMs: posInt(env, "ONE_SHOT_POLL_INTERVAL_MS", 2_000),
     mcpIpRate: {
       max: posInt(env, "MCP_IP_RATE_MAX", 120),
       windowMs: posInt(env, "MCP_IP_RATE_WINDOW_MS", 60 * 1000),
@@ -241,5 +290,7 @@ export function loadConfig(env: Record<string, string | undefined>): GatewayConf
       .split(",")
       .map((o) => o.trim().replace(/\/+$/, ""))
       .filter((o) => o !== ""),
+    identityPolicyId: identityPolicyId(env),
+    switchSlot: switchSlot(env),
   };
 }

@@ -4,14 +4,23 @@
 # OpenAI-compatible API. Same shape as the kimi replicas; distinct only in
 # instance name, container, env file, Traefik host/router, and advert model.
 # Shares the same OpenRouter API key as the kimi suppliers (accepted ceiling;
-# supplier has no 429/backoff). Advert caps: max_output_tokens=262144,
-# max_processing_ms=3600000; OPENAI_TIMEOUT_MS matched.
+# supplier has no 429/backoff). Advert caps: max_output_tokens=943717 (the
+# OpenRouter maximum for the model), max_processing_ms=3600000;
+# OPENAI_TIMEOUT_MS matched. OPENAI_MAX_TOKENS stays empty in the host env
+# file: OpenRouter skips providers that declare a lower limit than the value of
+# a call, so an operator default at the maximum would send every call without a
+# buyer limit to 6 of 14 providers (docs/DEPLOY_NEW_SUPPLIER.md, section 7).
 #
 # Pre-flight:
 #   1. DNS (proxied): mp-suppliers-deepseek-flash-1.vector.apexfusion.org → host
 #   2. supplier/.env.deepseek-flash-1 on host (chmod 600): SUPPLIER_PRIV_KEY_HEX,
 #        OPENAI_API_KEY, OGMIOS_URL, NETWORK_ID=1, VECTOR_ZERO_TIME_MS,
 #        ESCROW_REF_UTXO, ADVERT_REF_UTXO, ADVERT_REF, LIVE_CHAIN=1
+#        Identity release (Part 2 §9.2, §9.6): IDENTITY_POLICY_ID, AGENT_ID,
+#        IDENTITY_ESCROW_REF_UTXO, IDENTITY_ADVERT_REF_UTXO
+#        For tx:register-record (docs/DEPLOY_NEW_SUPPLIER.md §4.8):
+#        IDENTITY_REF_UTXO, IDENTITY_CONTROLLER_PUB_KEY_HEX. Its offline `sign`
+#        step reads SIGNER_PRIV_KEY_HEX; never put that key in this file.
 #   3. Networks marketplace-mainnet-net + traefik-net already exist.
 
 name: marketplace-mainnet-supplier-deepseek-flash-1

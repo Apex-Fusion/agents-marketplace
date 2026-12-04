@@ -5,6 +5,10 @@
 #
 # Code-level mainnet safety (env-gate / wallet allowlist / MAINNET=1 flag,
 # tracked in ARCHITECTURE.md §9 #5) is still a separate open follow-up.
+#
+# Identity release (Part 2 §6, §9.6): buyer/.env also holds IDENTITY_POLICY_ID,
+# IDENTITY_ESCROW_REF_UTXO and SWITCH_SLOT (the escrow switch slot) once the
+# identity deployment publishes them. Keep ESCROW_REF_UTXO for the drain.
 
 name: marketplace-mainnet-buyer
 
@@ -18,6 +22,8 @@ services:
     # On SIGTERM the buyer finishes in-flight requests (a paid Paper2Agent build
     # model call lasts up to its advert SLA, 300 s) and then its background
     # Accepts (at most 60 s) before it exits.
+    # The decoder check of the buyer ends a shutdown that it starts after 10 s (DECODER_STOP_LIMIT_MS in buyer/src/index.ts), not
+    # after this value: that shutdown starts only when the library cannot decode, so the work that waits for it cannot end well.
     stop_grace_period: 330s
     env_file:
       - path: ../../buyer/.env

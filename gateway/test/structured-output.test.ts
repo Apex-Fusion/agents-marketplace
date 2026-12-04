@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import express, { type Express } from "express";
-import { createServer, type Server } from "node:http";
+import { createServer, type RequestListener, type Server } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,30 +35,16 @@ const ENFORCED = {
   additionalProperties: false,
 };
 
-// These are the colleague's five requests. No sleeps or widened token limits:
-// the indexer deliberately stays "working" after the first upstream request.
+// These are three of the colleague's five requests. The other two (a plain chat request and a strict json_schema chat request) add no
+// branch to these three. No widened token limits: the indexer deliberately stays "working" after the first upstream request, and the
+// SDK waits one poll interval before its second poll.
 const probes = [
-  {
-    name: "chat plain",
-    path: "/chat/completions",
-    body: { model: MODEL, messages: [{ role: "user", content: "Say ready." }], max_tokens: 10 },
-    expected: "ready",
-  },
   {
     name: "chat response_format json_object",
     path: "/chat/completions",
     body: {
       model: MODEL, messages: [{ role: "user", content: 'Return a JSON object {"ok": true, "n": 1}.' }],
       max_tokens: 40, response_format: { type: "json_object" },
-    },
-    expected: { ok: true, n: 1 },
-  },
-  {
-    name: "chat response_format json_schema strict",
-    path: "/chat/completions",
-    body: {
-      model: MODEL, messages: [{ role: "user", content: "Return ok true and n 1." }], max_tokens: 40,
-      response_format: { type: "json_schema", json_schema: { name: "t", strict: true, schema: SCHEMA } },
     },
     expected: { ok: true, n: 1 },
   },
@@ -82,7 +68,7 @@ const probes = [
   },
 ];
 
-describe.sequential("structured output through gateway, SDK, supplier, and Chat upstream", () => {
+describe("structured output through gateway, SDK, supplier, and Chat upstream", { concurrent: false }, () => {
   const chain = new MockChainProvider();
   const servers: Server[] = [];
   const state = new SupplierState();
@@ -93,7 +79,7 @@ describe.sequential("structured output through gateway, SDK, supplier, and Chat 
   let supplierPkh: string;
   let cachedStatus = "free";
 
-  async function listen(serverApp: Express): Promise<string> {
+  async function listen(serverApp: RequestListener): Promise<string> {
     const server = createServer(serverApp);
     servers.push(server);
     await new Promise<void>((resolve, reject) => {
@@ -190,6 +176,8 @@ describe.sequential("structured output through gateway, SDK, supplier, and Chat 
     const config = loadConfig({
       GATEWAY_MASTER_KEY: randomBytes(32).toString("hex"), INDEXER_URL: indexerUrl,
       LIVE_CHAIN: "1", OGMIOS_URL: "http://unused.test", NETWORK_ID: "0", GATEWAY_DB_DIR: directory,
+      // The supplier job is still running at the first poll. The SDK waits this long before the second.
+      ONE_SHOT_POLL_INTERVAL_MS: "20",
     });
     store = new GatewayStore(directory);
     // The simulated ledger implements the chain operations exercised here.

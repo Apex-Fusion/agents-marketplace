@@ -153,7 +153,7 @@ Each OpenAI-compatible supplier must select one upstream mode:
 | HuggingFace router | `responses` | base URL; native adapter appends `/v1/responses` |
 | DeepSeek direct | `responses` | set exact `OPENAI_RESPONSES_URL=https://api.deepseek.com/responses` |
 | Codex Responses proxy v1.40 for `gpt-5.6-sol` | `responses` | set `OPENAI_RESPONSES_STREAM_ONLY=1` |
-| Hetzner Inference | `chat-completions` | base URL; adapter appends `/v1/chat/completions` |
+| Hetzner Inference | `chat-completions` | base URL; adapter appends `/v1/chat/completions`; above 300 s per call also `OPENAI_CHAT_STREAM_ONLY=1` and `OPENAI_CONTEXT_TOKENS` |
 | Local llama.cpp and OpenClaw | `chat-completions` | keep the explicit compatibility mode |
 | Production Ollama | `responses` with `LLM_BACKEND=openai` | point the base URL at Ollama's native `/v1/responses` service |
 
@@ -161,6 +161,13 @@ There is no HTTP fallback between modes. Native OpenRouter, HuggingFace, and
 DeepSeek requests use `store:false` and full Item replay. The Codex stream
 collector takes complete Items from `response.output_item.done`; it never
 builds authoritative output from partial deltas.
+
+A call longer than 300 s needs a provider that sends data while it works. The
+Node `fetch` of the supplier ends a call without a response header
+(`UND_ERR_HEADERS_TIMEOUT`) or without body data after 300 s, whatever
+`OPENAI_TIMEOUT_MS` is. A Hetzner supplier with a long advert collects the
+Chat Completions SSE (`OPENAI_CHAT_STREAM_ONLY=1`) and caps an output limit to
+`OPENAI_CONTEXT_TOKENS` minus an input bound; see `docs/HETZNER_SETUP.md`.
 
 The GPT rollout replaces the v1.36 Chat Completions pin with v1.40 native
 Responses and `gpt-5.6-sol`. Keep its existing advert price and bonds. An
@@ -348,13 +355,19 @@ starts talking to a real Ogmios, no compose changes are needed.
 
 Merges to `main` deploy automatically to the mainnet host once CI is green:
 
-1. `.github/workflows/ci.yml` runs typecheck + vitest on the merge commit.
+1. `.github/workflows/ci.yml` runs the jobs that the change needs (typecheck,
+   vitest by package, Aiken checks) and its `gate` job on the merge commit.
+   `docs/TESTING.md` describes the jobs.
 2. On success, `.github/workflows/deploy-mainnet.yml` SSHes into the host
    (secret `DEPLOY_SSH_KEY`, host key pinned in the workflow) and executes
    `deploy/mainnet/deploy.sh` **at the new commit** (`git show FETCH_HEAD:...`),
    so deploy logic always matches the code being deployed.
 3. The script checks out `origin/main`, maps the old-to-new diff to affected
-   compose projects, and builds all affected images before restarts.
+   compose projects, and builds all affected images before restarts. It drops
+   test-only paths from the diff first (`tests/`, `test/`, `__tests__/`,
+   `*.test.*`, `*.spec.*`, `tsconfig.test.json`, `vitest.*` in the root), and
+   below `contracts/` only the two `plutus.json` blueprints count. A change of
+   tests alone restarts nothing.
 4. Before each supplier restart, it creates
    `/dev/shm/marketplace-draining`. This blocks new admission.
 5. It waits for `/status` to report `active_sessions: 0` and no working job.
@@ -388,3 +401,57 @@ Manual controls:
 Projects with no running containers on the host (e.g. wallet-monitor) are
 skipped; image-only projects (ollama, chatmock, tts-piper) redeploy only when
 their own compose file changes.
+
+## 11. Health of the decoder library
+
+The gateway, the buyer, the supplier (also as a child of the Paper2Agent publisher), the surplus seller and the Paper2Agent
+publisher load the Cardano decoder library. Each of these processes checks the library after each HTTP request and once each second:
+
+1. It puts the stack pointer of the library back to its start value when the pointer is lower. It then writes one line:
+   `The stack pointer of the decoder library was <n> bytes below its start value. The process put it back.`
+2. It asks the library to decode one known value.
+
+When the library cannot decode the value, the process writes one line:
+`The decoder library cannot decode a known value. The process stops so that its supervisor starts it again.`
+It then takes the shutdown path that a SIGTERM takes, with its drain logic, and ends with exit code 1. Docker starts it again
+(`restart: unless-stopped`). The publisher starts a Paper2Agent supplier child again when the child exits by itself (for example
+after this stop), at most once in 30 s, without a request. A child that the publisher stops itself (a switch of the advert, a stop
+of the publisher) is not started again.
+
+No Docker stop stands behind a shutdown that the check starts. The check starts it only when the library cannot decode, so the work
+that still runs and needs the library cannot end well, and a long drain only delays the restart. So the gateway, the buyer, the
+supplier and the surplus seller end themselves with exit code 1 after 10 s (`DECODER_STOP_LIMIT_MS` in the code of each process).
+10 s is the time that Docker gives a stop when a compose file has no `stop_grace_period`. The buyer keeps its `stop_grace_period`
+of 330 s for a stop that Docker starts.
+
+The publisher waits for the full time of its `stop_grace_period` (17 min): its paid work runs in supplier children, which are
+separate processes with their own copy of the library, so a drain can end well. A test (`tests/unit/decoder-stop-limits.test.ts`)
+keeps each limit at or below the `stop_grace_period` in its compose file in `deploy/mainnet/` (10 s when the file has none), and
+keeps the limit of the publisher equal to it.
+
+When no failure happens, the check changes nothing and writes nothing.
+
+## 12. Images: bundled servers
+
+The images of the buyer, the gateway, the indexer, the supplier, the wallet monitor and Paper2Agent run an esbuild bundle of the
+server, not the TypeScript source: `node --enable-source-maps <service>/dist-server/index.js`. The Dockerfile builds it with
+`node scripts/ci/build-service.mjs <service>` after it copies the sources. So no tsx process and no esbuild process run next to a
+service. On 2026-11-23 these two processes used about 250 MiB of RAM and 175 MiB of swap on the mainnet host.
+
+The rules of the bundle (the header of the script has the details):
+
+- The workspace packages (`@marketplace/*`) are in the bundle. Each other import is the path of a file in `node_modules`, resolved
+  from the source file that imports it, because pnpm gives each package only its own dependencies. So the bundle works only in
+  `/repo`, where the image builds it.
+- `import.meta.url` of a bundled source file is the URL of that source file, so the blueprint readers still find
+  `contracts/*/plutus.json`.
+- The live CBOR builders load lucid through a dynamic import with `@vite-ignore`, which keeps lucid out of the browser bundle of the
+  buyer. The script makes these imports literal, and esbuild puts the modules into lazy chunks: lucid still loads only on the live
+  path. A marked import without a constant fails the build.
+- Stack traces show the TypeScript files and lines (`--enable-source-maps`), also in the field `frame=` of the error log lines.
+- An entry file starts its service only when `process.argv[1]` is the source (`src/index.ts`) or the bundle
+  (`dist-server/index.js`).
+
+tsx stays in the images for the operator CLIs (for example `node_modules/.bin/tsx supplier/src/cli/post-advert.ts`), for the surplus
+seller (its compose file runs a CLI) and for the supplier children of the Paper2Agent publisher. CI builds all six bundles in the job
+`typecheck` (step "Bundle the services").

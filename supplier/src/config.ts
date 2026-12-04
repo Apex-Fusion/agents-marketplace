@@ -39,6 +39,17 @@
  *   OLLAMA_TIMEOUT_MS      — ollama request timeout in ms (default 120_000)
  *   OPENAI_TIMEOUT_MS      — openai request timeout in ms (default 180_000 — GPT
  *                            first-token latency is longer than local Ollama)
+ *   OPENAI_CHAT_STREAM_ONLY
+ *                          — "1" collects the Chat Completions SSE even for buffered
+ *                            one-shot calls. For a provider that sends no response
+ *                            header before the answer is complete (Hetzner): the
+ *                            Node fetch gives up on such a call after 300 s,
+ *                            whatever OPENAI_TIMEOUT_MS is. Strict "1" only. Default
+ *                            off. Requires OPENAI_UPSTREAM_API=chat-completions.
+ *   OPENAI_CONTEXT_TOKENS  — context window of the upstream model in tokens (default
+ *                            unset). An output limit is then capped to the window
+ *                            minus an upper bound of the input, so that a buyer limit
+ *                            near the window does not make the provider refuse the call.
  *   OPENAI_SESSION_PASSTHROUGH
  *                          — "1" switches chat-session turns to the stateful-
  *                            upstream contract (OpenClaw): escrow ref as the
@@ -56,12 +67,32 @@
  *                          — periodic wallet self-consolidate tick interval
  *                            (default 600_000 = 10 min). "0" disables the
  *                            ticker. Only fires while LIVE_CHAIN=1.
+ *   DRAIN_MARKER_PATH      — file whose existence makes the supplier refuse new work
+ *                            (503 supplier_draining). Default
+ *                            /dev/shm/marketplace-draining, the file that deploy.sh and
+ *                            the drain procedures create in the container. Production
+ *                            sets nothing; a test host that holds that file sets
+ *                            another path.
+ *   AGENT_ID               — the supplier's own agent: 64 lowercase hex characters
+ *                            (the identifier that tx:register-record prints). The
+ *                            supplier works a new (16-field) escrow only for its own
+ *                            agent. Unset: the agent of the configured new advert,
+ *                            else none (legacy escrows only). When both are set they
+ *                            must name the same agent.
+ *   IDENTITY_POLICY_ID     — the identity hash (56 hex), read by the shared builders.
+ *                            Required to Claim and Submit new escrows.
+ *   IDENTITY_ESCROW_REF_UTXO / IDENTITY_ADVERT_REF_UTXO
+ *                          — reference scripts of the new escrow and advert
+ *                            (tx:publish-reference-scripts). ESCROW_REF_UTXO and
+ *                            ADVERT_REF_UTXO stay for legacy escrows until the
+ *                            drain ends (Part 2 §9.6).
  *
  * On error: throws Error whose message names the offending field (matches
  * supplier-config.test.ts assertion that error message mentions field name).
  */
 
 import { isIP } from "node:net";
+import { parseAgentId } from "./identity/agent.js";
 
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const TX_HASH_RE = /^[0-9a-fA-F]{64}$/;
@@ -69,6 +100,9 @@ const NON_NEG_INT_RE = /^(?:0|[1-9]\d*)$/;
 const POS_INT_RE = /^[1-9]\d*$/;
 const USD_RE = /^(?:0|[1-9]\d*)(?:\.\d{1,9})?$/;
 const PKH_RE = /^[0-9a-fA-F]{56}$/;
+
+/** The drain marker that deploy.sh and the drain procedures create in the container. */
+const DEFAULT_DRAIN_MARKER_PATH = "/dev/shm/marketplace-draining";
 
 /** Lowercased hostname of a URL, or "" if it doesn't parse. */
 function hostnameOf(url: string): string {
@@ -191,6 +225,14 @@ export interface SupplierConfig {
   /** Collect the native SSE result for providers whose JSON aggregate omits output. */
   openaiResponsesStreamOnly: boolean;
   /**
+   * Collect the Chat Completions SSE even for buffered one-shot calls. For
+   * providers that send no response header before the answer is complete
+   * (Hetzner): the Node fetch gives up on such a call after 300 s, whatever
+   * OPENAI_TIMEOUT_MS is. Env: OPENAI_CHAT_STREAM_ONLY="1". Requires
+   * OPENAI_UPSTREAM_API=chat-completions.
+   */
+  openaiChatStreamOnly: boolean;
+  /**
    * When true, native Responses calls send `reasoning:{effort:"none"}`.
    * Explicit Chat Completions adapters send the documented OpenRouter
    * `reasoning:{enabled:false}` extension. Set via OPENAI_REASONING=off.
@@ -201,6 +243,13 @@ export interface SupplierConfig {
    * explicitly supplies max_output_tokens.
    */
   openaiMaxTokens: number;
+  /**
+   * Context window of the upstream model in tokens (env OPENAI_CONTEXT_TOKENS).
+   * 0 means unknown. With it, an output limit is capped to the window minus an
+   * upper bound of the input, so that a buyer limit near the window does not
+   * make the provider refuse the call.
+   */
+  openaiContextTokens: number;
   /**
    * When true, chat-session turns speak the STATEFUL-upstream contract
    * (e.g. an OpenClaw gateway): each turn sends the escrow ref as the OpenAI
@@ -226,6 +275,8 @@ export interface SupplierConfig {
   /** Empty string when capabilityKind="chat". */
   piperUrl: string;
   advertRef: AdvertRef;
+  /** AGENT_ID: the supplier's own agent (64 lowercase hex). Undefined when unset. */
+  agentId?: string;
   networkId: 0 | 1;
   port: number;
   /** IP literal to bind. Undefined keeps the default all-interfaces listener. */
@@ -291,6 +342,13 @@ export interface SupplierConfig {
    * Default 600_000 (10 min). Only fires while liveChain=true.
    */
   walletHealthIntervalMs: number;
+  /**
+   * While a file exists at this path, the supplier refuses new work with
+   * 503 supplier_draining. Env: DRAIN_MARKER_PATH. Default
+   * /dev/shm/marketplace-draining: deploy.sh creates that file in the container
+   * before a restart, so production sets nothing.
+   */
+  drainMarkerPath: string;
   /** Optional balance-aware provider resale mode. Null preserves legacy behavior. */
   reseller: ResellerConfig | null;
   paper2agent?: Paper2AgentConfig;
@@ -408,6 +466,7 @@ export function loadConfig(env: Record<string, string | undefined>): SupplierCon
   }
 
   const advertRefStr = requireField(env, "ADVERT_REF");
+  const agentId = parseAgentId(env.AGENT_ID, "loadConfig: AGENT_ID");
   const advertRef = parseAdvertRef(advertRefStr);
 
   const networkIdStr = requireField(env, "NETWORK_ID");
@@ -466,6 +525,10 @@ export function loadConfig(env: Record<string, string | undefined>): SupplierCon
   if (openaiResponsesStreamOnly && openaiUpstreamApi !== "responses") {
     throw new Error("loadConfig: OPENAI_RESPONSES_STREAM_ONLY requires OPENAI_UPSTREAM_API=responses");
   }
+  const openaiChatStreamOnly = env.OPENAI_CHAT_STREAM_ONLY === "1";
+  if (openaiChatStreamOnly && openaiUpstreamApi !== "chat-completions") {
+    throw new Error("loadConfig: OPENAI_CHAT_STREAM_ONLY requires OPENAI_UPSTREAM_API=chat-completions");
+  }
 
   // OPENAI_REASONING — "off"/"false"/"0"/"no" disables upstream reasoning.
   // Native Responses calls send reasoning:{effort:"none"}. Explicit
@@ -501,6 +564,17 @@ export function loadConfig(env: Record<string, string | undefined>): SupplierCon
       throw new Error("loadConfig: OPENAI_MAX_TOKENS must be a positive integer");
     }
     openaiMaxTokens = Number(maxTokStr);
+  }
+
+  // OPENAI_CONTEXT_TOKENS — optional context window of the upstream model.
+  // Unset (0) leaves an output limit as the buyer and the operator set it.
+  const contextTokStr = env.OPENAI_CONTEXT_TOKENS;
+  let openaiContextTokens = 0;
+  if (contextTokStr !== undefined && contextTokStr !== "") {
+    if (!POS_INT_RE.test(contextTokStr)) {
+      throw new Error("loadConfig: OPENAI_CONTEXT_TOKENS must be a positive integer");
+    }
+    openaiContextTokens = Number(contextTokStr);
   }
 
   // OPENAI_SESSION_PASSTHROUGH — "1" switches chat-session turns to the
@@ -624,6 +698,9 @@ export function loadConfig(env: Record<string, string | undefined>): SupplierCon
     }
     walletHealthIntervalMs = Number(whIntervalStr);
   }
+
+  // DRAIN_MARKER_PATH — an empty value counts as unset, so the drain gate stays on at the default path.
+  const drainMarkerPath = env.DRAIN_MARKER_PATH || DEFAULT_DRAIN_MARKER_PATH;
 
   const resellerFields = [
     "RESELLER_DATABASE_URL",
@@ -751,12 +828,15 @@ export function loadConfig(env: Record<string, string | undefined>): SupplierCon
     openaiUpstreamApi,
     openaiResponsesUrl,
     openaiResponsesStreamOnly,
+    openaiChatStreamOnly,
     openaiReasoningDisabled,
     openaiMaxTokens,
+    openaiContextTokens,
     openaiSessionPassthrough,
     openaiModelOverride,
     piperUrl,
     advertRef,
+    agentId,
     networkId,
     port,
     bindHost,
@@ -779,6 +859,7 @@ export function loadConfig(env: Record<string, string | undefined>): SupplierCon
     revisionProbeMode,
     liveChain,
     walletHealthIntervalMs,
+    drainMarkerPath,
     reseller,
     paper2agent,
     buyerGuardExemptPkhs,

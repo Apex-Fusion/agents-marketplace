@@ -7,6 +7,7 @@
     "typecheck": "tsc --noEmit",
     "tx:gen-keypair": "tsx src/cli/gen-keypair.ts",
     "tx:post-advert": "tsx src/cli/post-advert.ts",
+    "tx:register-record": "tsx src/cli/register-record.ts",
     "paper2agent:register": "tsx src/cli/register-paper2agent.ts",
     "tx:retire-advert": "tsx src/cli/retire-advert.ts",
     "tx:publish-reference-scripts": "tsx src/cli/publish-reference-scripts.ts",
@@ -21,7 +22,7 @@
     "@noble/ed25519": "^2.1.0",
     "@noble/hashes": "^1.8.0",
     "bech32": "^2.0.0",
-    "express": "^4.21.2",
+    "express": "^4.22.3",
     "pg": "^8.16.3"
   },
   "devDependencies": {
@@ -29,6 +30,6 @@
     "@types/pg": "^8.15.5",
     "@types/supertest": "^6.0.2",
     "supertest": "^7.0.0",
-    "typescript": "^5.7.2"
+    "typescript": "^7.0.2"
   }
 }

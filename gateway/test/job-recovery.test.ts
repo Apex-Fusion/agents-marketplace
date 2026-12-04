@@ -2,25 +2,40 @@ import { randomUUID } from "crypto";
 import { rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   MockChainProvider,
   type OutputReference,
   type Utxo,
 } from "@marketplace/shared/chain";
-import { encodeEscrowDatum, type EscrowDatum } from "@marketplace/shared/cbor";
-import type { WalletKey } from "@marketplace/shared/tx";
+import {
+  encodeEscrowDatum,
+  encodeIdentityEscrowDatum,
+  plutusAddressFromBech32,
+  type EscrowDatum,
+  type IdentityDatum,
+  type IdentityEscrowDatum,
+  type Status,
+} from "@marketplace/shared/cbor";
+import { SupplierError } from "@marketplace/buyer/sdk";
+import type { IdentityBlueprint, WalletKey } from "@marketplace/shared/tx";
 import { loadConfig } from "../src/config.js";
 import type { GatewayDeps } from "../src/deps.js";
 import { GatewayStore, type ApiKeyRow } from "../src/db/store.js";
 import {
   recoverOneShotJobs,
+  reserveOneShotSupplier,
   runOneShotJob,
   updateOneShotJob,
 } from "../src/oneShotJobs.js";
+import { GatewayError, notFound } from "../src/openai/errors.js";
 import type { EscrowLineage } from "../src/onchain/settle.js";
+import type { SupplierCandidate } from "../src/routing/selectSupplier.js";
 import { Mutex, type KeyContext, type SdkRegistry } from "../src/sdk/registry.js";
+import { WalletTransactionGuardError } from "../src/sdk/walletTransactions.js";
 import { deriveWalletKey, genPrivKeyHex } from "../src/wallet.js";
+import { TEST_IDENTITY_HASH, testIdentityBlueprint } from "../../tests/fixtures/identity-builders/blueprint.js";
+import { agentRecord, recordUtxo, testWallet, tombstone } from "../../tests/fixtures/identity-builders/world.js";
 
 const MASTER_KEY = "c7".repeat(32);
 const MODEL = "recovery-model";
@@ -259,6 +274,7 @@ function syntheticTransactionType(txCborHex: string): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const store of [...stores]) closeStore(store);
   for (const directory of directories.splice(0)) {
     rmSync(directory, { recursive: true, force: true });
@@ -811,5 +827,461 @@ describe("one-shot financial recovery", () => {
     expect(await chain.queryUtxo({ txHash: "1".repeat(64), index: 2 })).not.toBeNull();
     expect(store.listUsage(key.id, 10)).toEqual([]);
     expect(chain.submissions).toEqual([]);
+  });
+
+  it("skips an escrow whose datum the chain client withheld, says so one time, and asks the chain no more", async () => {
+    const directory = databaseDirectory("withheld-datum");
+    const store = openStore(directory);
+    const chain = new ObservedMockChain();
+    chain.advanceSlot(Math.floor(Date.now() / 1_000));
+    const { key, walletKey } = keyFixture("key-withheld");
+    store.insertKey(key);
+    const txHash = randomUUID().replace(/-/g, "").repeat(2);
+    const escrowRef = `${txHash}#1`;
+    insertFundedJob(store, {
+      id: "job-withheld",
+      keyId: key.id,
+      supplierPkh: "d".repeat(56),
+      escrowRef,
+      state: "submitted",
+      receiptHash: "2".repeat(64),
+      advertMarker: "e",
+    });
+    // The output is on chain, and the chain client withheld its datum: the output has no datum.
+    chain.seed({ ref: { txHash, index: 1 }, address: "addr_test1_escrow_recovery", lovelace: 4_000_000n, assets: {}, datumHex: null, scriptRef: null });
+    const indexer = lineageIndexer({ [escrowRef]: liveLineage(escrowRef, "Submitted", Date.now() - 120_000) });
+    const queries = vi.spyOn(chain, "queryUtxo");
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const deps = makeDeps(directory, store, chain, indexer.fetchFn, registryFor(key, walletKey, chain));
+
+    await expect(recoverOneShotJobs(deps)).resolves.toBeDefined();
+    await expect(recoverOneShotJobs(deps)).resolves.toBeDefined();
+
+    // No settlement and nothing submitted: the job stays as it was, for a later look.
+    expect(chain.submissions).toEqual([]);
+    expect(store.getOneShotJob("job-withheld")).toMatchObject({ state: "submitted", error: null });
+    // The second pass does not ask the chain about the reference again.
+    expect(queries.mock.calls.filter(([ref]) => ref.txHash === txHash)).toHaveLength(1);
+    const lines = log.mock.calls.map(([line]) => String(line)).filter((line) => line.includes(`skipping escrow ${escrowRef}`));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("[gateway:recovery]");
+    log.mockRestore();
+    queries.mockRestore();
+  });
+
+  it("leaves the job as it is when the chain no longer lists the output of its escrow (spent after the indexer's snapshot)", async () => {
+    const directory = databaseDirectory("spent-after-snapshot");
+    const store = openStore(directory);
+    const chain = new ObservedMockChain();
+    chain.advanceSlot(Math.floor(Date.now() / 1_000));
+    const { key, walletKey } = keyFixture("key-spent");
+    store.insertKey(key);
+    const txHash = randomUUID().replace(/-/g, "").repeat(2);
+    const escrowRef = `${txHash}#1`;
+    insertFundedJob(store, {
+      id: "job-spent",
+      keyId: key.id,
+      supplierPkh: "d".repeat(56),
+      escrowRef,
+      state: "submitted",
+      receiptHash: "2".repeat(64),
+      advertMarker: "e",
+    });
+    // The indexer still lists the escrow as live. The chain holds no such output: nothing is seeded.
+    const indexer = lineageIndexer({ [escrowRef]: liveLineage(escrowRef, "Submitted", Date.now() - 120_000) });
+    const deps = makeDeps(directory, store, chain, indexer.fetchFn, registryFor(key, walletKey, chain));
+
+    await recoverOneShotJobs(deps);
+
+    expect(chain.submissions).toEqual([]);
+    expect(store.getOneShotJob("job-spent")).toMatchObject({ state: "submitted", error: null });
+    expect(store.listUsage(key.id, 10)).toEqual([]);
+  });
+});
+
+describe("one-shot recovery — new escrows (identity layout)", () => {
+  const AGENT = "a1".repeat(32);
+  const controller = testWallet("recovery controller");
+  const agentKey = testWallet("recovery agent key", 0);
+  let blueprint: IdentityBlueprint;
+
+  beforeAll(() => {
+    vi.stubEnv("IDENTITY_POLICY_ID", TEST_IDENTITY_HASH);
+    blueprint = testIdentityBlueprint();
+  });
+
+  afterAll(() => {
+    vi.unstubAllEnvs();
+  });
+
+  interface SyntheticBody {
+    type: string;
+    inputs: OutputReference[];
+    referenceInputs: OutputReference[];
+    outputs: Array<{ address: string; lovelace: string; datumHex: string | null }>;
+    requiredSigners: string[];
+  }
+
+  /** The JSON body of a synthetic (mock backend) transaction; bigints stay strings. */
+  function syntheticBody(txCborHex: string): SyntheticBody {
+    const byteLength = Number.parseInt(txCborHex.slice(0, 8), 16);
+    return JSON.parse(Buffer.from(txCborHex.slice(8, 8 + byteLength * 2), "hex").toString("utf8")) as SyntheticBody;
+  }
+
+  const revoked = (invalidFrom: number | null): Status => ({
+    type: "Revoked", by: { type: "ControllerSet" }, reason: 1, at: Date.now() - 60_000, invalidFrom, successor: null,
+  });
+
+  function identityEscrow(walletKey: WalletKey, changes: Partial<IdentityEscrowDatum>): IdentityEscrowDatum {
+    return {
+      buyer_pkh: walletKey.pubKeyHash,
+      supplier_pkh: agentKey.pubKeyHash,
+      advert_ref: { txHash: "ad".repeat(32), index: 0 },
+      capability_id: CAPABILITY,
+      request_spec_hash: "1".repeat(64),
+      prompt_hash: "2".repeat(64),
+      payment_lovelace: PRICE,
+      buyer_bond_lovelace: 1_000_000n,
+      supplier_bond_lovelace: 1_000_000n,
+      deliver_by: Date.now() + 60_000,
+      posted_at: Date.now() - 120_000,
+      submitted_at: null,
+      result_receipt_hash: null,
+      state: "Open",
+      agent_id: AGENT,
+      refund: { address: plutusAddressFromBech32(walletKey.address), datum: null },
+      ...changes,
+    };
+  }
+
+  function seedIdentityEscrow(chain: ObservedMockChain, ref: OutputReference, datum: IdentityEscrowDatum): Utxo {
+    const utxo: Utxo = {
+      ref,
+      address: blueprint.escrowScriptAddress(0),
+      lovelace: datum.payment_lovelace + datum.buyer_bond_lovelace + datum.supplier_bond_lovelace,
+      assets: {},
+      datumHex: encodeIdentityEscrowDatum(datum),
+      scriptRef: null,
+    };
+    chain.seed(utxo);
+    return utxo;
+  }
+
+  /** The agent record at the testnet identity address (the deps use NETWORK_ID 0). */
+  function seedRecord(chain: ObservedMockChain, datum: IdentityDatum): Utxo {
+    const utxo: Utxo = {
+      ...recordUtxo(blueprint, datum, { txHash: "7e".repeat(32), index: 0 }, AGENT),
+      address: blueprint.identityScriptAddress(0),
+    };
+    chain.seed(utxo);
+    return utxo;
+  }
+
+  function liveWorld(label: string) {
+    const directory = databaseDirectory(label);
+    const store = openStore(directory);
+    const chain = new ObservedMockChain();
+    chain.advanceSlot(Math.floor(Date.now() / 1_000));
+    const { key, walletKey } = keyFixture(`key-${label}`);
+    store.insertKey(key);
+    return { directory, store, chain, key, walletKey };
+  }
+
+  it("counts a RefundRevokedEscrow terminal as a refund", async () => {
+    const { directory, store, chain, key, walletKey } = liveWorld("refund-terminal");
+    const createdAt = Date.now() - 120_000;
+    const escrowRef = `${"5".repeat(64)}#0`;
+    insertFundedJob(store, {
+      id: "job-refund-terminal",
+      keyId: key.id,
+      supplierPkh: agentKey.pubKeyHash,
+      escrowRef,
+      createdAt,
+      advertMarker: "5",
+    });
+    const refundTx = "c".repeat(64);
+    const indexer = lineageIndexer({
+      [escrowRef]: {
+        original_ref: escrowRef,
+        rows: [{ utxo_ref: escrowRef, state: "Claimed", posted_at: createdAt, spent_tx: refundTx }],
+        terminal: { type: "RefundRevokedEscrow", tx_hash: refundTx },
+      },
+    });
+
+    await recoverOneShotJobs(makeDeps(directory, store, chain, indexer.fetchFn, registryFor(key, walletKey, chain)));
+
+    expect(store.getOneShotJob("job-refund-terminal")).toMatchObject({ state: "reclaimed", settle_tx_hash: refundTx });
+    expect(store.listUsage(key.id, 10)).toMatchObject([{
+      status: "reclaimed", cost_lovelace: null, failure_reason: "interrupted request refunded",
+    }]);
+    expect(chain.submissions).toEqual([]);
+  });
+
+  it("refunds a Submitted new escrow of an agent revoked from before submitted_at", async () => {
+    const { directory, store, chain, key, walletKey } = liveWorld("refund-revoked-live");
+    const escrowRef = `${"6".repeat(64)}#0`;
+    const receipt = "e".repeat(64);
+    const submittedAt = Date.now() - 60_000;
+    insertFundedJob(store, {
+      id: "job-refund-revoked",
+      keyId: key.id,
+      supplierPkh: agentKey.pubKeyHash,
+      escrowRef,
+      state: "submitted",
+      receiptHash: receipt,
+      advertMarker: "6",
+    });
+    const escrow = seedIdentityEscrow(chain, { txHash: "6".repeat(64), index: 0 }, identityEscrow(walletKey, {
+      state: "Submitted", submitted_at: submittedAt, result_receipt_hash: receipt,
+    }));
+    const record = seedRecord(chain, tombstone(agentRecord(controller, agentKey), revoked(submittedAt - 1_000)));
+    const indexer = lineageIndexer({ [escrowRef]: liveLineage(escrowRef, "Submitted", Date.now() - 120_000) });
+
+    await recoverOneShotJobs(makeDeps(directory, store, chain, indexer.fetchFn, registryFor(key, walletKey, chain)));
+
+    expect(store.getOneShotJob("job-refund-revoked")).toMatchObject({ state: "reclaimed" });
+    expect(store.listUsage(key.id, 10)).toMatchObject([{ status: "reclaimed", cost_lovelace: null }]);
+    expect(chain.submissions).toHaveLength(1);
+    const body = syntheticBody(chain.submissions[0]!);
+    expect(body.type).toBe("refund-revoked");
+    expect(body.inputs).toEqual([escrow.ref]);
+    expect(body.referenceInputs).toEqual([record.ref]);
+    expect(body.requiredSigners).toEqual([]);
+    expect(body.outputs.map((output) => [output.address, String(output.lovelace)]))
+      .toEqual([[walletKey.address, `${escrow.lovelace}n`]]);
+    expect(await chain.queryUtxo(escrow.ref)).toBeNull();
+  });
+
+  it("accepts a Submitted new escrow of an Active agent", async () => {
+    const { directory, store, chain, key, walletKey } = liveWorld("identity-accept");
+    const escrowRef = `${"8".repeat(64)}#0`;
+    const receipt = "e".repeat(64);
+    insertFundedJob(store, {
+      id: "job-identity-accept",
+      keyId: key.id,
+      supplierPkh: agentKey.pubKeyHash,
+      escrowRef,
+      state: "submitted",
+      receiptHash: receipt,
+      advertMarker: "8",
+    });
+    seedIdentityEscrow(chain, { txHash: "8".repeat(64), index: 0 }, identityEscrow(walletKey, {
+      state: "Submitted", submitted_at: Date.now() - 60_000, result_receipt_hash: receipt,
+    }));
+    seedRecord(chain, agentRecord(controller, agentKey));
+    const indexer = lineageIndexer({ [escrowRef]: liveLineage(escrowRef, "Submitted", Date.now() - 120_000) });
+
+    await recoverOneShotJobs(makeDeps(directory, store, chain, indexer.fetchFn, registryFor(key, walletKey, chain)));
+
+    expect(store.getOneShotJob("job-identity-accept")).toMatchObject({ state: "completed" });
+    expect(chain.submissions.map((tx) => syntheticBody(tx).type)).toEqual(["accept"]);
+    expect(store.sumCostLovelace(key.id)).toBe(PRICE);
+  });
+
+  it("does not Accept a Submitted new escrow without the receipt that the SDK verified (Part 2 §6.3)", async () => {
+    const { directory, store, chain, key, walletKey } = liveWorld("identity-unverified");
+    const escrowRef = `${"a".repeat(64)}#0`;
+    // The SDK refused the receipt (for example agent_did_mismatch): no receipt_hash, the job recovers.
+    insertFundedJob(store, {
+      id: "job-identity-unverified",
+      keyId: key.id,
+      supplierPkh: agentKey.pubKeyHash,
+      escrowRef,
+      state: "recovering",
+      advertMarker: "a",
+    });
+    seedIdentityEscrow(chain, { txHash: "a".repeat(64), index: 0 }, identityEscrow(walletKey, {
+      state: "Submitted", submitted_at: Date.now() - 60_000, result_receipt_hash: "e".repeat(64),
+    }));
+    seedRecord(chain, agentRecord(controller, agentKey));
+    const indexer = lineageIndexer({ [escrowRef]: liveLineage(escrowRef, "Submitted", Date.now() - 120_000) });
+
+    await recoverOneShotJobs(makeDeps(directory, store, chain, indexer.fetchFn, registryFor(key, walletKey, chain)));
+
+    expect(chain.submissions).toEqual([]);
+    expect(store.getOneShotJob("job-identity-unverified")).toMatchObject({ state: "failed" });
+    expect(store.listUsage(key.id, 10)).toMatchObject([{
+      status: "failed", cost_lovelace: null, failure_reason: "no verified receipt; the new escrow is not accepted",
+    }]);
+  });
+
+  it("reclaims an Open new escrow past deliver_by to the refund address without a buyer signature", async () => {
+    const { directory, store, chain, key, walletKey } = liveWorld("identity-reclaim");
+    const escrowRef = `${"9".repeat(64)}#0`;
+    const deliverBy = Date.now() - 61_000;
+    insertFundedJob(store, {
+      id: "job-identity-reclaim",
+      keyId: key.id,
+      supplierPkh: agentKey.pubKeyHash,
+      escrowRef,
+      deliverBy,
+      advertMarker: "9",
+    });
+    const escrow = seedIdentityEscrow(chain, { txHash: "9".repeat(64), index: 0 }, identityEscrow(walletKey, {
+      deliver_by: deliverBy, posted_at: deliverBy - 30_000,
+    }));
+    seedRecord(chain, agentRecord(controller, agentKey));
+    const indexer = lineageIndexer({ [escrowRef]: liveLineage(escrowRef, "Open", Date.now() - 120_000) });
+
+    await recoverOneShotJobs(makeDeps(directory, store, chain, indexer.fetchFn, registryFor(key, walletKey, chain)));
+
+    expect(store.getOneShotJob("job-identity-reclaim")).toMatchObject({ state: "reclaimed" });
+    expect(chain.submissions).toHaveLength(1);
+    const body = syntheticBody(chain.submissions[0]!);
+    expect(body.type).toBe("reclaim");
+    expect(body.requiredSigners).toEqual([]);
+    expect(body.outputs.map((output) => [output.address, String(output.lovelace)]))
+      .toEqual([[walletKey.address, `${escrow.lovelace}n`]]);
+  });
+});
+
+function routedCandidate(supplierPkh: string): SupplierCandidate {
+  return {
+    advertRef: { txHash: "a".repeat(64), index: 0 },
+    utxoRef: `${"a".repeat(64)}#0`,
+    supplierPkh,
+    model: MODEL,
+    capabilityId: CAPABILITY,
+    endpointUrl: "https://supplier-a.test",
+    priceLovelace: PRICE,
+    buyerBondLovelace: 1_000_000n,
+    supplierBondLovelace: 1_000_000n,
+    maxOutputTokens: 512,
+    maxProcessingMs: 30_000,
+    status: "free",
+    agentId: null,
+  };
+}
+
+describe("log line of a failed one-shot job", () => {
+  const PRIVATE_TEXT = "private prompt or generated output in an upstream error";
+
+  function logFixture(label: string) {
+    const directory = databaseDirectory(label);
+    const store = openStore(directory);
+    const { key } = keyFixture(`key-${label}`);
+    const deps = makeDeps(directory, store, new ObservedMockChain(), noIndexerCalls());
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    return { store, key, deps, errorLog };
+  }
+
+  /** The one logged line: it must start with `head`, then name the place in this test file where the error was made. */
+  function expectLineWithFrame(errorLog: { mock: { calls: unknown[][] } }, head: string, tail = ""): void {
+    expect(errorLog.mock.calls).toHaveLength(1);
+    const line = String(errorLog.mock.calls[0][0]);
+    const frame = " frame=";
+    const at = line.indexOf(frame);
+    expect(line.slice(0, at)).toBe(head);
+    expect(line.slice(at + frame.length)).toMatch(new RegExp(`^\\S*job-recovery\\.test\\.ts:\\d+${tail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`));
+  }
+
+  it("writes one line for a funded job that goes to recovering, without the error message", async () => {
+    const { store, key, deps, errorLog } = logFixture("log-recovering");
+    const supplierPkh = "b".repeat(56);
+    const escrowRef = `${"5".repeat(64)}#0`;
+
+    await expect(runOneShotJob(deps, key, { id: "job-log-recovering", model: MODEL }, async () => {
+      updateOneShotJob(deps, "job-log-recovering", {
+        state: "funding", supplier_pkh: supplierPkh, escrow_ref: escrowRef,
+      });
+      throw new SupplierError("internal_error", { status: 500, message: PRIVATE_TEXT });
+    })).rejects.toBeInstanceOf(SupplierError);
+
+    expectLineWithFrame(
+      errorLog,
+      `[gateway:one-shot] failed job=job-log-recovering key=${key.id} model="${MODEL}" supplier=${supplierPkh} ` +
+      `state=recovering code=upstream_error escrow=${escrowRef} error_class=SupplierError`,
+    );
+    expect(JSON.stringify(errorLog.mock.calls)).not.toContain(PRIVATE_TEXT);
+    expect(store.getOneShotJob("job-log-recovering")).toMatchObject({ state: "recovering", error: "upstream_error" });
+  });
+
+  it("writes one line for a job that fails before its escrow, without the error message", async () => {
+    const { store, key, deps, errorLog } = logFixture("log-failed");
+
+    await expect(runOneShotJob(deps, key, { id: "job-log-failed", model: MODEL }, async () => {
+      throw new Error(PRIVATE_TEXT);
+    })).rejects.toThrow(PRIVATE_TEXT);
+
+    expect(errorLog).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(errorLog.mock.calls)).not.toContain(PRIVATE_TEXT);
+    expect(store.getOneShotJob("job-log-failed")).toMatchObject({ state: "failed", error: "internal_error" });
+  });
+
+  it("keeps the message of a wallet guard error, which has only transaction hashes", async () => {
+    const { key, deps, errorLog } = logFixture("log-wallet-guard");
+    const supplierPkh = "d".repeat(56);
+    const escrowRef = `${"6".repeat(64)}#0`;
+    const txHash = "c".repeat(64);
+    const message = `pending wallet transaction ${txHash} remains unresolved after exact resubmission failed`;
+
+    await expect(runOneShotJob(deps, key, { id: "job-log-guard", model: MODEL }, async () => {
+      updateOneShotJob(deps, "job-log-guard", {
+        state: "funding", supplier_pkh: supplierPkh, escrow_ref: escrowRef,
+      });
+      throw new WalletTransactionGuardError(message, { cause: new Error(PRIVATE_TEXT) });
+    })).rejects.toBeInstanceOf(WalletTransactionGuardError);
+
+    expectLineWithFrame(
+      errorLog,
+      `[gateway:one-shot] failed job=job-log-guard key=${key.id} model="${MODEL}" supplier=${supplierPkh} ` +
+      `state=recovering code=wallet_transaction_pending escrow=${escrowRef} ` +
+      "error_class=WalletTransactionGuardError",
+      ` detail="${message}"`,
+    );
+    expect(JSON.stringify(errorLog.mock.calls)).not.toContain(PRIVATE_TEXT);
+  });
+
+  it("quotes and cuts the model, which is text from the caller", async () => {
+    const { key, deps, errorLog } = logFixture("log-model");
+    const model = `evil"\n[gateway:sweeper] fake line ${"x".repeat(200)}`;
+
+    await expect(runOneShotJob(deps, key, { id: "job-log-model", model }, async () => {
+      throw notFound("model_not_found", "no eligible supplier", "model");
+    })).rejects.toBeInstanceOf(GatewayError);
+
+    expect(errorLog).toHaveBeenCalledTimes(1);
+    const line = String(errorLog.mock.calls[0]![0]);
+    expect(line).not.toMatch(/[\r\n]/);
+    expect(line).toContain('model="evil\\"\\n[gateway:sweeper] fake line x');
+    expect(line).not.toContain("x".repeat(101));
+  });
+
+  it("writes no line for a capacity timeout, a cancelled request or a full queue", async () => {
+    const { store, key, deps, errorLog } = logFixture("log-quiet");
+    const supplierPkh = "e".repeat(56);
+
+    for (const code of ["supplier_capacity_timeout", "request_cancelled", "concurrency_queue_full"]) {
+      await expect(runOneShotJob(deps, key, { id: `job-${code}`, model: MODEL }, async () => {
+        throw new GatewayError(503, "server_error", code, "text of the error");
+      })).rejects.toMatchObject({ code });
+    }
+
+    // The waiting job of a caller whose supplier is busy: the code that the real wait raises.
+    expect(store.insertOneShotJob({
+      id: "job-holder", key_id: "key-other", owner_id: "worker-holder", model: MODEL, created_at: Date.now(),
+    })).toBe(true);
+    expect(store.reserveOneShotSupplier("job-holder", "worker-holder", [supplierCandidate(supplierPkh)]))
+      .toBeDefined();
+    deps.config.oneShotQueueTimeoutMs = 50;
+    await expect(runOneShotJob(deps, key, { id: "job-waiting", model: MODEL }, async () =>
+      reserveOneShotSupplier(deps, "job-waiting", async () => [routedCandidate(supplierPkh)]),
+    )).rejects.toMatchObject({ code: "supplier_capacity_timeout" });
+    expect(store.getOneShotJob("job-waiting")).toMatchObject({ state: "failed", error: "supplier_capacity_timeout" });
+
+    // The request of a caller that closed the connection: the code that the real wait raises.
+    const controller = new AbortController();
+    await expect(runOneShotJob(deps, key, { id: "job-closed", model: MODEL, signal: controller.signal }, async () => {
+      controller.abort();
+      await reserveOneShotSupplier(deps, "job-closed", async () => [routedCandidate(supplierPkh)], controller.signal);
+    })).rejects.toMatchObject({ code: "request_cancelled" });
+    expect(store.getOneShotJob("job-closed")).toMatchObject({ state: "failed", error: "request_cancelled" });
+    expect(errorLog).not.toHaveBeenCalled();
+
+    // Another code on the same fixture does write its line.
+    await expect(runOneShotJob(deps, key, { id: "job-control", model: MODEL }, async () => {
+      throw new Error("boom");
+    })).rejects.toThrow("boom");
+    expect(errorLog).toHaveBeenCalledTimes(1);
   });
 });

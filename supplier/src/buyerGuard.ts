@@ -1,13 +1,16 @@
 /**
  * supplier/src/buyerGuard.ts — interim guard: one acceptable job per buyer.
  *
- * The deployed escrow validator checks the Accept payout by summing every
+ * The legacy escrow validator checks the Accept payout by summing every
  * output to the supplier key and does not limit escrow inputs per
- * transaction. A buyer holding two Submitted escrows of this supplier inside
- * their accept windows can Accept both in one transaction and pay the
- * supplier once. Until the escrow validator requires one escrow input per
- * transaction, the supplier refuses to Claim a buyer's escrow while another
- * escrow of the same buyer and this supplier key can still be Accepted:
+ * transaction. A buyer holding two Submitted legacy escrows of this supplier
+ * inside their accept windows can Accept both in one transaction and pay the
+ * supplier once. The identity escrow contract (contracts/identity-marketplace,
+ * rule 1) requires the escrow input to be the only script input of its
+ * transaction, so a new (16-field) escrow can never share an Accept with
+ * another escrow, new or legacy. So, for a legacy escrow only, the supplier
+ * refuses to Claim it while another legacy escrow of the same buyer and this
+ * supplier key can still be Accepted:
  *   - Claimed and before its deliver_by (it can still be Submitted), or
  *   - Submitted and inside submitted_at + ACCEPT_WINDOW_MS.
  *
@@ -16,19 +19,20 @@
  * already retries 409 `supplier_busy` on the same escrow) or Reclaims after
  * deliver_by.
  *
- * The check scans the escrow script address on chain, as tx:release-escrows
- * does, so it holds across restarts and across processes sharing the supplier
- * key. Callers run it while they hold the only slot that can Claim (capacity
- * 1), or inside walletMutex right before buildClaimTx (chat sessions), so a
- * claim this process just confirmed is visible to the next check.
+ * The check scans the legacy escrow script address on chain, as
+ * tx:release-escrows does, so it holds across restarts and across processes
+ * sharing the supplier key. Callers run it while they hold the only slot that
+ * can Claim (capacity 1), or inside walletMutex right before buildClaimTx
+ * (chat sessions), so a claim this process just confirmed is visible to the
+ * next check.
  *
  * Buyer keys listed in BUYER_GUARD_EXEMPT_PKHS (first-party buyers such as
  * the gateway) skip the check.
  */
 
 import type { ChainProvider, OutputReference, Utxo } from "@marketplace/shared/chain";
-import { decodeEscrowDatum } from "@marketplace/shared/cbor";
-import { ACCEPT_WINDOW_MS, loadBlueprint } from "@marketplace/shared/tx";
+import { decodeEscrowDatum, type EscrowDatum, type IdentityEscrowDatum } from "@marketplace/shared/cbor";
+import { ACCEPT_WINDOW_MS, isIdentityEscrowDatum, loadBlueprint } from "@marketplace/shared/tx";
 
 /** Clock-skew allowance on both deadlines: refuse a little longer, never shorter. */
 export const BUYER_GUARD_MARGIN_MS = 60_000;
@@ -51,8 +55,13 @@ export interface BuyerGuardParams {
   exemptBuyerPkhs?: readonly string[];
 }
 
+/** Whether the guard applies to the escrow being claimed: legacy escrows only (see above). */
+export function buyerGuardApplies(escrow: EscrowDatum | IdentityEscrowDatum): boolean {
+  return !isIdentityEscrowDatum(escrow);
+}
+
 /**
- * The escrow address to scan. Live: the marketplace escrow script address, so
+ * The legacy escrow address to scan. Live: the marketplace escrow script address, so
  * a request cannot point the scan at an arbitrary address. Mock chains: the
  * address the admitted escrow sits at (test fixtures use a placeholder).
  */
@@ -75,7 +84,7 @@ export async function findAcceptableJobOfBuyer(p: BuyerGuardParams): Promise<Acc
     try {
       datum = decodeEscrowDatum(utxo.datumHex);
     } catch {
-      continue; // foreign or malformed datum at the script address
+      continue; // foreign or malformed datum, or a new 16-field escrow (never shares an Accept)
     }
     if (datum.supplier_pkh !== p.supplierPkh || datum.buyer_pkh !== p.buyerPkh) continue;
 

@@ -1,0 +1,930 @@
+#!/usr/bin/env node
+// scripts/coverage-diff: compare the coverage of a base commit and the head, by location.
+//
+// The head is the current worktree, with the uncommitted changes. The base is a temporary git
+// worktree of the base commit. Each side runs the default test suite (the vitest projects `unit`
+// and `ui`) with the v8 coverage provider on a build host (`rx`) and writes two reports:
+// coverage-summary.json (the percentages) and coverage-final.json (the statements and branches
+// with their positions and counts). The script prints a markdown table of the percentages of
+// each file for the text of a pull request. The table is information.
+//
+// A guarded file is a source file of tests/coverage-guard.json (money, signature, key and
+// chain decoding code). The script exits 1 when a guarded file has a statement or a branch that
+// the base run covers (count above 0) and the head run does not (count 0). It matches the two
+// runs by source position (line and column), because the keys of the v8 data shift between runs.
+// It exits 3 when fewer than half of the covered locations of the guarded files have a location
+// at the same position in the other run: the two runs cannot be compared (see "Locations").
+// Run `scripts/coverage-diff --help` for the options and the exit status.
+//
+// Facts that the code relies on:
+// - The keys of a coverage summary are absolute paths of the copy on the build host. The script
+//   changes them to paths relative to the repository root (see `relativeKeys`).
+// - `rx` copies the worktree to the same path on the build host and installs the dependencies
+//   there. The base worktree is a second root, so the base run starts `rx` in the base folder.
+//   Then `rx` installs the dependencies of the base copy by itself.
+// - The base copy is below /tmp. On build-0 and build-1, /tmp is on another disk than the home
+//   folder, so pnpm cannot link from its store in the home folder. It makes a second store in
+//   /tmp/.pnpm-store (about 420 MB, kept) and links the base copy from it. The script removes the
+//   base copy on the build host at the end of the run.
+// - Git ignores .vitest-cache, so the reports and the logs stay out of every commit.
+
+import { spawn, spawnSync } from "node:child_process";
+import { copyFileSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+
+const EXIT_OK = 0;
+const EXIT_DROP = 1;
+const EXIT_USAGE = 2;
+const EXIT_RUN = 3;
+
+const DEFAULT_EPSILON = 0.005;
+const DEFAULT_GUARD = "tests/coverage-guard.json";
+const AREAS = new Set(["money", "signature", "chain-decoding", "key"]);
+const TOP_DROPS = 15;
+// The comparison by position is valid when at least this share of the covered locations of the guarded files has a location at the
+// same position in the head run. Two runs of the same source match almost fully. A run of vitest 2 and a run of vitest 5 match in
+// about 0.1 % of the locations: their data has two shapes (see "Locations").
+const MIN_MATCHED_SHARE = 0.5;
+const RUN_TIMEOUT_MS = 30 * 60 * 1000;
+const WORK_DIR = ".vitest-cache/coverage-diff";
+
+// The coverage run. It must stay the same on both sides. The projects `unit` and `ui` are the tests that `pnpm test` ran before
+// the project `aiken-eval` was part of it; the project `aiken-eval` needs aiken on PATH. A base commit that defines no such
+// projects (neither `vitest.workspace.ts` nor `test.projects` in `vitest.config.ts`) finds no test file on that side.
+// Vitest 4 removed `coverage.extensions`, so a pattern with no extension also matches the data files of a source folder (`.json`,
+// `.css`). The pattern names the extensions that vitest 2 used by default, for the code files of this repository.
+const CODE_FILES = "*.{js,cjs,mjs,ts,mts,tsx,jsx}";
+const COVERAGE_INCLUDE = [`*/src/**/${CODE_FILES}`, `packages/shared/src/**/${CODE_FILES}`];
+const COVERAGE_COMMAND = [
+  "pnpm", "exec", "vitest", "run", "--project", "unit", "--project", "ui",
+  "--coverage", "--coverage.provider=v8", "--coverage.reporter=json-summary", "--coverage.reporter=json",
+  ...COVERAGE_INCLUDE.map((pattern) => `--coverage.include=${pattern}`),
+];
+const INCLUDED_PATH = /^(?:[^/]+|packages\/shared)\/src\/./;
+
+const HELP = `Usage: scripts/coverage-diff [options]
+
+Run the default test suite (the vitest projects unit and ui) with line and branch coverage on a base commit and on the head.
+Compare the two results by source location. Print a markdown table for the text of a pull request.
+
+The head is the current worktree, with the uncommitted changes. The base is a temporary
+worktree of the base commit. Both runs use "rx" on the build hosts.
+
+Options:
+  --base REF         The base commit or ref. Default: the merge base of HEAD and origin/main.
+  --guard FILE       The list of guarded files. Default: ${DEFAULT_GUARD} in the repository root.
+  --host NAME        The rx host for both runs. Default: two different hosts at the same time,
+                     when two hosts answer. With one host, the runs go one after the other.
+  --base-summary F   Do not run the base. Read this coverage-summary.json and the
+                     coverage-final.json in the same folder.
+  --head-summary F   Do not run the head. Read this coverage-summary.json and the
+                     coverage-final.json in the same folder.
+  --json-out FILE    Write the comparison as JSON.
+  --md-out FILE      Write the markdown table to FILE too.
+  --epsilon X        A fall of the percentage of less than X points is not shown as "fell".
+                     Default: ${DEFAULT_EPSILON}.
+  -h, --help         Show this text.
+
+Exit status:
+  0  No guarded file lost a covered location.
+  1  A guarded file lost a covered location, or a guarded file is missing at the head,
+     or the guard list names a file that no summary holds.
+  2  Usage error.
+  3  A run failed: rx exit status 125, a failed test run, or no report. Also: the two runs cannot
+     be compared by position (fewer than ${100 * MIN_MATCHED_SHARE} % of the covered locations of the guarded files match).
+
+Rule:
+  A guarded file lost coverage when it has a location that the base run covers (count above 0)
+  and the head run does not cover (count 0). A location is a statement or a branch arm. The
+  script matches the two runs by source position (line and column), because the keys of the v8
+  data shift between runs: v8 adds and moves items with count 0, and the number of branches of a
+  file changes by a few between two runs of the same code. A base location with no head location
+  at the same position is not compared: the source changed there, or v8 reports no range for it.
+  A base run and a head run of different vitest versions can have two shapes of data (vitest 4
+  changed the remapping of the v8 data): then almost no position matches, and the script exits 3.
+  The percentages are information. A fall of a percentage with no lost location is not a drop.
+
+Files:
+  .vitest-cache/coverage-diff/<head|base>/coverage-summary.json  The percentages of each run.
+  .vitest-cache/coverage-diff/<head|base>/coverage-final.json    The statements and branches of each run.
+  .vitest-cache/coverage-diff/<head|base>.log                    The output of each run.
+`;
+
+class UsageError extends Error {}
+class RunError extends Error {}
+
+const children = new Set();
+let interrupted = false;
+
+function note(message) {
+  process.stderr.write(`coverage-diff: ${message}\n`);
+}
+
+// ---- Command line ----------------------------------------------------------------------------
+
+function parseCli(argv) {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: false,
+      strict: true,
+      options: {
+        base: { type: "string" },
+        guard: { type: "string" },
+        host: { type: "string" },
+        "base-summary": { type: "string" },
+        "head-summary": { type: "string" },
+        "json-out": { type: "string" },
+        "md-out": { type: "string" },
+        epsilon: { type: "string" },
+        help: { type: "boolean", short: "h" },
+      },
+    }).values;
+  } catch (error) {
+    throw new UsageError(`${error.message.split("\n")[0].replace(/\.$/, "")}. Run scripts/coverage-diff --help.`);
+  }
+  const epsilon = parsed.epsilon === undefined ? DEFAULT_EPSILON : Number(parsed.epsilon);
+  if (!Number.isFinite(epsilon) || epsilon < 0 || String(parsed.epsilon).trim() === "") {
+    throw new UsageError("The option --epsilon needs a number that is 0 or more.");
+  }
+  for (const name of ["base-summary", "head-summary"]) {
+    const summary = parsed[name];
+    if (summary === undefined) continue;
+    if (!existsSync(summary)) throw new UsageError(`The file ${summary} of --${name} does not exist.`);
+    if (!existsSync(finalFileOf(summary))) {
+      throw new UsageError(`The file ${finalFileOf(summary)} does not exist. --${name} needs the coverage-final.json (the reporter json) in the same folder.`);
+    }
+  }
+  return { ...parsed, epsilon };
+}
+
+// ---- Git -------------------------------------------------------------------------------------
+
+function git(args, cwd, { allowFailure = false } = {}) {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: 1 << 28 });
+  if (result.error || result.status !== 0) {
+    if (allowFailure) return null;
+    throw new UsageError(`git ${args.join(" ")} failed: ${(result.stderr || result.error?.message || "").trim()}`);
+  }
+  return result.stdout;
+}
+
+function repositoryRoot() {
+  const output = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" });
+  if (output.error || output.status !== 0) {
+    throw new UsageError("This folder is not in a git worktree. Run the command in the repository.");
+  }
+  return output.stdout.trim();
+}
+
+function resolveBase(root, ref, haveSummary) {
+  if (ref !== undefined) {
+    const commit = git(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], root, { allowFailure: true });
+    if (!commit) throw new UsageError(`The ref ${ref} is not a commit of this repository.`);
+    return { commit: commit.trim(), label: `\`${ref}\`` };
+  }
+  const commit = git(["merge-base", "HEAD", "origin/main"], root, { allowFailure: true });
+  if (commit) return { commit: commit.trim(), label: "the merge base of HEAD and origin/main" };
+  if (haveSummary) return { commit: null, label: "the base summary file" };
+  throw new UsageError("There is no merge base of HEAD and origin/main. Use --base REF.");
+}
+
+function filesOfHead(root) {
+  return new Set(git(["ls-files", "-z", "--cached"], root).split("\0").filter(Boolean));
+}
+
+function filesOfCommit(root, commit) {
+  if (!commit) return new Set();
+  return new Set(git(["ls-tree", "-r", "-z", "--name-only", commit], root).split("\0").filter(Boolean));
+}
+
+function isDirty(root) {
+  return git(["status", "--porcelain"], root).trim() !== "";
+}
+
+// ---- Guard list ------------------------------------------------------------------------------
+
+function loadGuard(file) {
+  let data;
+  try {
+    data = JSON.parse(readFileSync(file, "utf8"));
+  } catch (error) {
+    throw new UsageError(`Cannot read the guard list ${file}: ${error.message}`);
+  }
+  if (!data || !Array.isArray(data.files) || data.files.length === 0) {
+    throw new UsageError(`${file}: the key "files" must be a list with at least one entry.`);
+  }
+  const guard = new Map();
+  data.files.forEach((entry, index) => {
+    const path = entry?.path;
+    if (typeof path !== "string" || path === "" || path.startsWith("/") || path.includes("\\") || path.split("/").includes("..")) {
+      throw new UsageError(`${file}: files[${index}] has no valid path.`);
+    }
+    if (!INCLUDED_PATH.test(path)) {
+      throw new UsageError(`${file}: ${path} is not below <package>/src/. The coverage run does not include it.`);
+    }
+    if (!AREAS.has(entry.area)) {
+      throw new UsageError(`${file}: ${path} has area ${JSON.stringify(entry.area)}. Use one of: ${[...AREAS].join(", ")}.`);
+    }
+    if (typeof entry.reason !== "string" || entry.reason.trim() === "") {
+      throw new UsageError(`${file}: ${path} has no reason.`);
+    }
+    if (guard.has(path)) throw new UsageError(`${file}: ${path} is in the list two times.`);
+    guard.set(path, { path, area: entry.area, reason: entry.reason });
+  });
+  return guard;
+}
+
+function checkGuardPaths(guard, file, headFiles, baseFiles) {
+  const unknown = [...guard.keys()].filter((path) => !headFiles.has(path) && !baseFiles.has(path));
+  if (unknown.length > 0) {
+    throw new UsageError(`${file}: these files are not tracked at the base or at the head: ${unknown.join(", ")}.`);
+  }
+}
+
+// ---- Build hosts and runs --------------------------------------------------------------------
+
+// The hosts that answer `rx --status`, with the least loaded host first.
+function listHosts() {
+  const output = spawnSync("rx", ["--status"], { encoding: "utf8", timeout: 60_000 });
+  const hosts = [];
+  for (const line of (output.stdout ?? "").split("\n")) {
+    const match = /^([A-Za-z0-9._-]+): \d+ threads, load ([0-9.]+)/.exec(line);
+    if (match) hosts.push({ name: match[1], load: Number(match[2]) });
+  }
+  return hosts.sort((a, b) => a.load - b.load);
+}
+
+// Choose the host of each side. `parallel` is true only when the two sides use different hosts.
+function chooseHosts(hostOption, runHead, runBase) {
+  if (hostOption !== undefined) return { head: hostOption, base: hostOption, parallel: false };
+  if (!(runHead && runBase)) return { head: undefined, base: undefined, parallel: false };
+  const hosts = listHosts();
+  if (hosts.length >= 2) return { head: hosts[0].name, base: hosts[1].name, parallel: true };
+  if (hosts.length === 1) return { head: hosts[0].name, base: hosts[0].name, parallel: false };
+  return { head: undefined, base: undefined, parallel: false };
+}
+
+// Run one command. Write all its output to a log file. Forward the lines of rx itself to stderr.
+// Return the exit status and the build host that rx used: the first message of rx names it.
+function runLogged(command, args, { cwd, logFile, label }) {
+  return new Promise((done) => {
+    mkdirSync(dirname(logFile), { recursive: true });
+    const log = createWriteStream(logFile);
+    log.on("error", (error) => note(`Cannot write ${logFile}: ${error.message}`));
+    const child = spawn(command, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    children.add(child);
+    const result = { status: null, signal: null, timedOut: false, spawnError: null, host: null };
+    let pending = "";
+    let finished = false;
+    const timer = setTimeout(() => {
+      result.timedOut = true;
+      child.kill("SIGTERM");
+    }, RUN_TIMEOUT_MS);
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      children.delete(child);
+      log.end(() => done(result));
+    };
+    child.stdout.on("data", (chunk) => log.write(chunk));
+    child.stderr.on("data", (chunk) => {
+      log.write(chunk);
+      const lines = (pending + chunk.toString("utf8")).split("\n");
+      pending = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("rx: ")) continue;
+        result.host ??= /^rx: ([A-Za-z0-9._-]+): /.exec(line)?.[1] ?? null;
+        note(`${label}: ${line.slice(4, 200)}`);
+      }
+    });
+    child.on("error", (error) => {
+      result.spawnError = error;
+      if (child.pid === undefined) finish();
+    });
+    child.on("close", (status, signal) => {
+      result.status = status;
+      result.signal = signal;
+      finish();
+    });
+  });
+}
+
+function tailOf(file, count) {
+  try {
+    return readFileSync(file, "utf8").split("\n").slice(-count).join("\n");
+  } catch {
+    return "";
+  }
+}
+
+// Run the coverage of one side in the worktree `side.dir`. `rx` copies the two reports back.
+// Set `side.summary` (the file coverage-final.json is in the same folder), `side.seconds` and `side.host`.
+async function runSide(side, host, logFile) {
+  const report = `${WORK_DIR}/${side.name}`;
+  rmSync(join(side.dir, report), { recursive: true, force: true });
+  const args = [...(host ? ["--host", host] : []), "--pull", report, ...COVERAGE_COMMAND, `--coverage.reportsDirectory=${report}`];
+  note(`${side.name}: start the coverage run${host ? ` on ${host}` : ""}.`);
+  const started = Date.now();
+  const result = await runLogged("rx", args, { cwd: side.dir, logFile, label: side.name });
+  side.seconds = (Date.now() - started) / 1000;
+  side.host = result.host ?? host ?? null;
+  if (result.spawnError) throw new RunError(`Cannot start rx (${result.spawnError.message}). Install rx first.`);
+  if (result.timedOut) throw new RunError(`The ${side.name} run took more than ${RUN_TIMEOUT_MS / 60000} minutes and was stopped.`);
+  if (result.status !== 0) {
+    note(`The last lines of ${logFile}:`);
+    process.stderr.write(`${tailOf(logFile, 40)}\n`);
+    const cause = result.status === 125 ? "rx failed, and the command did not run or its result is not known" : `the command ended with status ${result.status ?? result.signal}`;
+    // A failed test run makes no coverage report. The default suite has no wall-clock limit since #53: the limit of
+    // packages/shared/src/cbor-depth.test.ts applies only in the night run (TEST_DEPTH=nightly). A test can still fail on a busy host.
+    const hint = result.status === 1 ? " A test can fail on a busy build host. Run the command again." : "";
+    throw new RunError(`The ${side.name} run failed: ${cause}. The output is in ${logFile}.${hint}`);
+  }
+  const summary = join(side.dir, report, "coverage-summary.json");
+  for (const file of [summary, finalFileOf(summary)]) {
+    if (!existsSync(file)) throw new RunError(`The ${side.name} run made no ${file}. The output is in ${logFile}.`);
+  }
+  side.summary = summary;
+  note(`${side.name}: the coverage run ended after ${side.seconds.toFixed(1)} s${side.host ? ` on ${side.host}` : ""}.`);
+}
+
+// Remove the temporary folder of the base run on the build host. It holds the copy of the base
+// worktree with its node_modules (about 430 MB). `rx` keeps a copy for 14 days, and each run of
+// this script uses a new folder. The command runs in the base worktree: `rx` needs a worktree.
+async function removeRemoteCopy(tree, host, logFile) {
+  if (!host) {
+    note(`The build host of the base run is not known. Run "rx --gc" later to remove ${tree.temp} there.`);
+    return;
+  }
+  const args = ["--host", host, "--no-sync", "--no-prepare", "sh", "-c", 'rm -rf "$1"', "sh", tree.temp];
+  const result = await runLogged("rx", args, { cwd: tree.dir, logFile, label: "cleanup" });
+  if (result.status !== 0) note(`Cannot remove ${tree.temp} on ${host}. Run "rx --gc" later.`);
+}
+
+// ---- Summaries -------------------------------------------------------------------------------
+
+// The summary rounds a percentage down to two decimals, as istanbul does. `shown` follows it.
+// `pct` is one exact division, with no rounding. The comparison uses `pct`.
+function makeMetric(covered, total, summaryPct) {
+  if (total > 0) {
+    return { covered, total, pct: (100 * covered) / total, shown: Math.floor((1000 * 100 * covered) / total / 10) / 100 };
+  }
+  const empty = Number.isFinite(summaryPct) ? summaryPct : 100;
+  return { covered, total, pct: empty, shown: empty };
+}
+
+function metric(entry) {
+  if (!entry || !Number.isFinite(entry.total) || !Number.isFinite(entry.covered)) return null;
+  return makeMetric(entry.covered, entry.total, entry.pct);
+}
+
+function readSummary(file) {
+  let data;
+  try {
+    data = JSON.parse(readFileSync(file, "utf8"));
+  } catch (error) {
+    throw new RunError(`Cannot read the coverage summary ${file}: ${error.message}`);
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new RunError(`${file} is not a coverage summary.`);
+  const entries = new Map();
+  for (const [key, value] of Object.entries(data)) {
+    if (key === "total") continue;
+    const lines = metric(value?.lines);
+    const branches = metric(value?.branches);
+    if (!lines || !branches) throw new RunError(`${file}: the entry ${key} has no line or branch numbers.`);
+    entries.set(key, { lines, branches });
+  }
+  if (entries.size === 0) throw new RunError(`${file} holds no file.`);
+  return entries;
+}
+
+// The root of a coverage report is unknown: its keys are absolute paths in the folder of the build host. For each key, the
+// longest suffix that is a tracked file gives a candidate root. The most frequent candidate wins.
+function rootPrefix(keys, tracked) {
+  const votes = new Map();
+  for (const key of keys) {
+    if (!key.startsWith("/")) continue;
+    for (let at = key.indexOf("/"); at !== -1; at = key.indexOf("/", at + 1)) {
+      if (tracked.has(key.slice(at + 1))) {
+        const prefix = key.slice(0, at + 1);
+        votes.set(prefix, (votes.get(prefix) ?? 0) + 1);
+        break;
+      }
+    }
+  }
+  let prefix = "";
+  let best = 0;
+  for (const [candidate, count] of votes) {
+    if (count > best) {
+      prefix = candidate;
+      best = count;
+    }
+  }
+  return prefix;
+}
+
+// Change the absolute keys of a summary to paths relative to the repository root.
+function relativeKeys(entries, prefix, file) {
+  const relative = new Map();
+  let outside = 0;
+  for (const [key, value] of entries) {
+    if (!key.startsWith("/")) relative.set(key, value);
+    else if (prefix !== "" && key.startsWith(prefix)) relative.set(key.slice(prefix.length), value);
+    else outside += 1;
+  }
+  if (relative.size === 0) throw new RunError(`${file}: no file of the summary is a tracked file of this repository.`);
+  if (outside > 0) note(`${file}: ${outside} file(s) are outside the root ${prefix || "(unknown)"} and are left out.`);
+  return relative;
+}
+
+// ---- Locations -------------------------------------------------------------------------------
+
+// coverage-final.json holds, for each file, the statements (statementMap, with the counts in `s`) and the branches
+// (branchMap, with one count for each arm in `b`). The keys of both maps are numbers in the order of the v8 ranges: they shift
+// between two runs of the same code, because v8 adds and moves items with count 0. The source position does not shift, so it is
+// the key here. The data has two shapes, and a run of each shape cannot be compared with a run of the other:
+// - vitest 2 and 3 (v8-to-istanbul) give one statement for each line (it starts at column 0) and one branch with one arm for each
+//   block range.
+// - vitest 4 and later (the AST-aware remapping) give a statement for each statement of the source, and the branches of the
+//   source with an arm for each path (`if`, `binary-expr`, `cond-expr`, `default-arg`, `switch`). The implicit `else` of an `if`
+//   is an arm with no position of its own; many statements and arms end at an unknown column (null in the JSON).
+function finalFileOf(summaryFile) {
+  return join(dirname(summaryFile), "coverage-final.json");
+}
+
+function addCount(map, key, count, info) {
+  const known = map.get(key);
+  if (known) known.count += count;
+  else map.set(key, { count, ...info });
+}
+
+// The statements and the branches of one file, by position. Entries with the same position share one count.
+function locationsOf(entry, file, path) {
+  if (!entry?.statementMap || !entry.s || !entry.branchMap || !entry.b) {
+    throw new RunError(`${file}: the entry of ${path} has no statement or branch data.`);
+  }
+  const statements = new Map();
+  for (const [id, location] of Object.entries(entry.statementMap)) {
+    const { line, column } = location.start;
+    addCount(statements, `${line}:${column}`, entry.s[id] ?? 0, { line, column });
+  }
+  const branches = new Map();
+  for (const [id, branch] of Object.entries(entry.branchMap)) {
+    const arms = branch.locations?.length > 0 ? branch.locations : [branch.loc];
+    arms.forEach((arm, index) => {
+      // An arm with no position of its own takes the position of its branch, and the key names the branch type and the arm.
+      const own = Number.isInteger(arm?.start?.line);
+      const { start, end } = own ? arm : branch.loc ?? {};
+      if (!Number.isInteger(start?.line)) throw new RunError(`${file}: the branch ${id} of ${path} has no position.`);
+      const key = `${own ? "" : `${branch.type} `}${start.line}:${start.column}-${end.line}:${end.column}#${index}`;
+      addCount(branches, key, entry.b[id]?.[index] ?? 0, { line: start.line, column: start.column, endLine: end.line, endColumn: end.column, arm: index, implicit: !own });
+    });
+  }
+  return { statements, branches };
+}
+
+// The locations of the wanted files (the guarded files) of one coverage-final.json. `prefix` is the root of its summary.
+function readLocations(file, prefix, wanted) {
+  let data;
+  try {
+    data = JSON.parse(readFileSync(file, "utf8"));
+  } catch (error) {
+    throw new RunError(`Cannot read the coverage data ${file}: ${error.message}`);
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new RunError(`${file} is not a coverage data file.`);
+  const files = new Map();
+  for (const [key, entry] of Object.entries(data)) {
+    const path = !key.startsWith("/") ? key : prefix !== "" && key.startsWith(prefix) ? key.slice(prefix.length) : null;
+    if (path !== null && wanted.has(path)) files.set(path, locationsOf(entry, file, path));
+  }
+  return files;
+}
+
+// The summary and the locations of one side. The locations are only those of the guarded files.
+function loadSide(summaryFile, tracked, wanted) {
+  const summary = readSummary(summaryFile);
+  const prefix = rootPrefix(summary.keys(), tracked);
+  return { entries: relativeKeys(summary, prefix, summaryFile), locations: readLocations(finalFileOf(summaryFile), prefix, wanted) };
+}
+
+// The locations that the base run covers (count above 0) and the head run does not (count 0), matched by position. A base
+// location with no head location at the same position is not compared: `unmatched` counts these, `matched` counts the others.
+function lostLocations(base, head) {
+  const lost = [];
+  let matched = 0;
+  let unmatched = 0;
+  for (const [kind, name] of [["statement", "statements"], ["branch", "branches"]]) {
+    for (const [key, before] of base[name]) {
+      if (before.count === 0) continue;
+      const after = head[name].get(key);
+      if (after === undefined) {
+        unmatched += 1;
+        continue;
+      }
+      matched += 1;
+      if (after.count === 0) {
+        const { count, ...position } = before;
+        lost.push({ kind, ...position });
+      }
+    }
+  }
+  lost.sort((a, b) => a.line - b.line || a.column - b.column || (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0));
+  return { lost, matched, unmatched };
+}
+
+// ---- Comparison ------------------------------------------------------------------------------
+
+function sum(entries, name) {
+  let covered = 0;
+  let total = 0;
+  for (const entry of entries.values()) {
+    covered += entry[name].covered;
+    total += entry[name].total;
+  }
+  return makeMetric(covered, total, 100);
+}
+
+function sameCounts(a, b) {
+  return a.lines.covered === b.lines.covered && a.lines.total === b.lines.total &&
+    a.branches.covered === b.branches.covered && a.branches.total === b.branches.total;
+}
+
+// A metric (lines or branches) of a file fell when two things are true:
+//   1. The percentage fell by more than epsilon.
+//   2. The file has more uncovered items than before.
+// This is information only. The v8 provider changes the number of branches of a file by a few between two runs of the same
+// code, and the percentage then moves with no lost test. The result of the script comes from the lost locations of the guarded
+// files (`lostLocations`), not from this rule.
+function fell(before, after, epsilon) {
+  return before.pct - after.pct > epsilon && after.total - after.covered > before.total - before.covered;
+}
+
+// `locations` holds the statements and the branches of the guarded files of each side: { base, head }, each a Map by path.
+function compare(base, head, guard, epsilon, locations) {
+  const rows = [];
+  for (const path of new Set([...base.keys(), ...head.keys()])) {
+    const before = base.get(path) ?? null;
+    const after = head.get(path) ?? null;
+    const guarded = guard.has(path);
+    const row = { path, guarded, area: guard.get(path)?.area ?? null, base: before, head: after, delta: null, fall: 0, changed: true, lost: [], matched: 0, unmatched: 0, flag: "" };
+    if (before && after) {
+      row.delta = { lines: after.lines.pct - before.lines.pct, branches: after.branches.pct - before.branches.pct };
+      const linesFell = fell(before.lines, after.lines, epsilon);
+      const branchesFell = fell(before.branches, after.branches, epsilon);
+      row.fall = Math.max(linesFell ? -row.delta.lines : 0, branchesFell ? -row.delta.branches : 0);
+      row.changed = !sameCounts(before, after);
+      if (guarded) {
+        const baseLocations = locations.base.get(path);
+        const headLocations = locations.head.get(path);
+        if (!baseLocations || !headLocations) {
+          throw new RunError(`The coverage summary of the ${baseLocations ? "head" : "base"} run holds ${path}, but its coverage-final.json does not.`);
+        }
+        ({ lost: row.lost, matched: row.matched, unmatched: row.unmatched } = lostLocations(baseLocations, headLocations));
+      }
+      if (row.lost.length > 0) {
+        row.flag = "LOST";
+        row.changed = true;
+      } else if (linesFell || branchesFell) {
+        row.flag = "fell";
+      } else if (row.changed) {
+        row.flag = "ok";
+      }
+    } else if (!before) {
+      row.flag = "new";
+    } else {
+      row.flag = guarded ? "REMOVED" : "removed";
+    }
+    rows.push(row);
+  }
+  return rows.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+// ---- Output ----------------------------------------------------------------------------------
+
+function pct(entry) {
+  return entry ? entry.shown.toFixed(2) : "-";
+}
+
+function shownDelta(before, after) {
+  return Math.round((after.shown - before.shown) * 100) / 100;
+}
+
+function signed(value) {
+  if (value === null) return "-";
+  const shown = Math.abs(value) < 0.005 ? 0 : value;
+  return `${shown > 0 ? "+" : ""}${shown.toFixed(2)}`;
+}
+
+function count(value) {
+  return value.toLocaleString("en-US");
+}
+
+function tableRow(row) {
+  const lines = row.delta ? signed(shownDelta(row.base.lines, row.head.lines)) : "-";
+  const branches = row.delta ? signed(shownDelta(row.base.branches, row.head.branches)) : "-";
+  return `| \`${row.path}\` | ${pct(row.base?.lines)} | ${pct(row.head?.lines)} | ${lines} | ${pct(row.base?.branches)} | ${pct(row.head?.branches)} | ${branches} | ${row.flag} |`;
+}
+
+function plural(number, one, many) {
+  return `${number} ${number === 1 ? one : many}`;
+}
+
+// The numbers behind a flagged file, so that a reader can tell a lost test from a run noise.
+function detail(row) {
+  if (!row.head) return `- \`${row.path}\`: the head has no coverage data for this file.`;
+  const text = (name) => {
+    const before = row.base[name];
+    const after = row.head[name];
+    const more = after.total - after.covered - (before.total - before.covered);
+    return `${name} ${before.covered} of ${before.total} covered at the base, ${after.covered} of ${after.total} at the head, uncovered ${more > 0 ? "+" : ""}${more}`;
+  };
+  const statements = row.lost.filter((item) => item.kind === "statement").length;
+  const lost = `${plural(statements, "statement", "statements")} and ${plural(row.lost.length - statements, "branch", "branches")} lost`;
+  return `- \`${row.path}\`: ${lost}; ${text("lines")}; ${text("branches")}.`;
+}
+
+const MAX_LOST_ROWS = 100;
+
+// The table rows of the lost locations of one file. A run of lost statements on the same or on consecutive lines is one row.
+// (In the AST data several statements can start on one line.)
+function lostRows(row) {
+  const runs = [];
+  for (const item of row.lost) {
+    if (item.kind !== "statement") continue;
+    const run = runs[runs.length - 1];
+    if (run && item.line <= run.last + 1) {
+      run.last = Math.max(run.last, item.line);
+      run.statements += 1;
+    } else {
+      runs.push({ first: item.line, last: item.line, statements: 1 });
+    }
+  }
+  const rows = runs.map((run) => {
+    const lines = run.first === run.last ? `${run.first}` : `${run.first}-${run.last}`;
+    return `| \`${row.path}\` | ${lines} | ${run.statements === 1 ? "statement" : `${run.statements} statements`} |`;
+  });
+  for (const item of row.lost) {
+    if (item.kind !== "branch") continue;
+    const place = `${item.line}:${item.column}-${item.endLine}:${item.endColumn ?? "end"}`;
+    rows.push(`| \`${row.path}\` | ${item.line} | branch ${place}${item.implicit ? `, arm ${item.arm + 1}` : ""} |`);
+  }
+  return rows;
+}
+
+const TABLE_HEAD = [
+  "| file | base lines % | head lines % | delta | base branches % | head branches % | delta | flag |",
+  "|---|---:|---:|---:|---:|---:|---:|---|",
+];
+
+function totalCell(entry) {
+  return `${entry.shown.toFixed(2)} % (${count(entry.covered)} of ${count(entry.total)})`;
+}
+
+function render({ baseLabel, headLabel, epsilon, totals, rows, missing, failures, comparison }) {
+  const guardedRows = rows.filter((row) => row.guarded);
+  const changedGuarded = guardedRows.filter((row) => row.changed);
+  const lostFiles = guardedRows.filter((row) => row.lost.length > 0);
+  const drops = failures.length;
+  const others = rows
+    .filter((row) => !row.guarded && row.flag === "fell")
+    .sort((a, b) => b.fall - a.fall || (a.path < b.path ? -1 : 1));
+  const added = rows.filter((row) => !row.guarded && row.flag === "new").length;
+  const removed = rows.filter((row) => !row.guarded && row.flag === "removed").length;
+  const out = [];
+  out.push("## Coverage change", "");
+  out.push(`Base: ${baseLabel}. Head: ${headLabel}.`);
+  out.push("Both sides ran the default test suite with the v8 coverage provider.");
+  out.push("A guarded file lost coverage when a statement or a branch that the base run covers (count above 0) has count 0 in the head run. The script matches the two runs by source position (line and column), because the keys of the v8 data shift between runs.");
+  out.push(`The percentages are information. A percentage fell when it fell by more than ${epsilon} points and the file has more uncovered lines or branches than before. The v8 provider changes the number of branches of a file by a few between two runs, so a fall with no lost location is not a drop.`);
+  out.push("Flags: LOST, a guarded file lost a covered location. REMOVED, a guarded file has no data at the head. fell, a percentage fell (information only). new, the file has no data at the base. ok, the numbers changed and the file lost nothing.", "");
+  out.push("| metric | base | head | delta |", "|---|---:|---:|---:|");
+  for (const [title, name] of [["Lines", "lines"], ["Branches", "branches"]]) {
+    out.push(`| ${title} | ${totalCell(totals.base[name])} | ${totalCell(totals.head[name])} | ${signed(shownDelta(totals.base[name], totals.head[name]))} |`);
+  }
+  out.push("", "### Guarded files", "");
+  if (changedGuarded.length === 0) {
+    out.push(`All ${guardedRows.length} guarded files with coverage data did not change.`);
+  } else {
+    out.push(`${changedGuarded.length} of ${guardedRows.length} guarded files changed. ${guardedRows.length - changedGuarded.length} did not change.`, "");
+    out.push(...TABLE_HEAD);
+    const order = (row) => (row.flag === "LOST" || row.flag === "REMOVED" ? 0 : 1);
+    for (const row of [...changedGuarded].sort((a, b) => order(a) - order(b) || b.fall - a.fall || (a.path < b.path ? -1 : 1))) {
+      out.push(tableRow(row));
+    }
+  }
+  out.push("", "### Lost locations of guarded files", "");
+  if (lostFiles.length === 0) {
+    out.push(comparison.comparable
+      ? "No guarded file has a statement or a branch that the base run covers and the head run does not."
+      : "Not checked: the two runs cannot be compared by position (see the next section).");
+  } else {
+    const table = lostFiles.flatMap(lostRows);
+    const locations = lostFiles.reduce((total, row) => total + row.lost.length, 0);
+    out.push(`${plural(locations, "location", "locations")} in ${plural(lostFiles.length, "guarded file", "guarded files")}. The base run covers them and the head run does not.`, "");
+    out.push("| file | line | kind |", "|---|---:|---|", ...table.slice(0, MAX_LOST_ROWS));
+    if (table.length > MAX_LOST_ROWS) out.push("", `The table shows ${MAX_LOST_ROWS} of ${table.length} rows. The option --json-out writes every location.`);
+  }
+  out.push("", "### Comparison by position", "");
+  out.push(`The base run covers ${count(comparison.covered)} statements and branches of the guarded files. ${count(comparison.matched)} of them (${(100 * comparison.share).toFixed(1)} %) have a location at the same position in the head run: the script compares these. ${count(comparison.unmatched)} have none and are not compared.`);
+  if (!comparison.comparable) {
+    out.push("", `The limit is ${100 * MIN_MATCHED_SHARE} %. The two runs cannot be compared by position. Their data has another shape (vitest 4 changed the remapping of the v8 data), or the source of the guarded files moved. Run the two sides with the same version of vitest.`);
+  }
+  const flagged = guardedRows.filter((row) => row.flag === "LOST" || row.flag === "REMOVED");
+  if (flagged.length > 0) {
+    out.push("", "Numbers of the guarded files that lost coverage:", "");
+    for (const row of flagged) out.push(detail(row));
+  }
+  if (missing.length > 0) {
+    out.push("", "### Guard list errors", "");
+    out.push("No coverage summary holds these guarded files. Fix the guard list.", "");
+    for (const path of missing) out.push(`- \`${path}\``);
+  }
+  out.push("", "### Other files with the largest fall (information)", "");
+  if (others.length === 0) {
+    out.push("The percentages of no other file fell.");
+  } else {
+    out.push(`The percentages of ${others.length} other file(s) fell.${others.length > TOP_DROPS ? ` The table shows the ${TOP_DROPS} largest falls.` : ""}`, "");
+    out.push(...TABLE_HEAD);
+    for (const row of others.slice(0, TOP_DROPS)) out.push(tableRow(row));
+  }
+  out.push("", `Other source files: ${added} new, ${removed} removed.`, "");
+  if (drops > 0) out.push(`RESULT: GUARDED DROP in ${drops} file(s)`);
+  else if (missing.length > 0) out.push(`RESULT: GUARD LIST ERROR in ${missing.length} path(s)`);
+  else if (!comparison.comparable) out.push(`RESULT: NOT COMPARABLE, ${count(comparison.matched)} of ${count(comparison.covered)} covered locations of the guarded files have a location at the same position in both runs`);
+  else out.push("RESULT: no guarded file lost coverage");
+  return out.join("\n");
+}
+
+function writeOutput(file, text) {
+  mkdirSync(dirname(resolve(file)), { recursive: true });
+  writeFileSync(file, text);
+}
+
+// ---- Main ------------------------------------------------------------------------------------
+
+// The temporary worktree of the base. The exit handler removes it when main() cannot.
+let baseTree = null;
+
+function cleanLocal() {
+  const tree = baseTree;
+  baseTree = null;
+  if (!tree) return;
+  const removed = spawnSync("git", ["worktree", "remove", "--force", tree.dir], { cwd: tree.root, encoding: "utf8" });
+  if (removed.status !== 0) {
+    rmSync(tree.dir, { recursive: true, force: true });
+    spawnSync("git", ["worktree", "prune"], { cwd: tree.root });
+  }
+  rmSync(tree.temp, { recursive: true, force: true });
+}
+
+async function main() {
+  const cli = parseCli(process.argv.slice(2));
+  if (cli.help) {
+    process.stdout.write(HELP);
+    return EXIT_OK;
+  }
+  const root = repositoryRoot();
+  const guardFile = cli.guard === undefined ? join(root, DEFAULT_GUARD) : resolve(cli.guard);
+  const guard = loadGuard(guardFile);
+  const base = resolveBase(root, cli.base, cli["base-summary"] !== undefined);
+  const headFiles = filesOfHead(root);
+  const baseFiles = filesOfCommit(root, base.commit);
+  checkGuardPaths(guard, guardFile, headFiles, baseFiles);
+
+  const headCommit = git(["rev-parse", "HEAD"], root).trim();
+  const dirty = isDirty(root);
+  const runHead = cli["head-summary"] === undefined;
+  const runBase = cli["base-summary"] === undefined;
+  const workDir = join(root, WORK_DIR);
+  const sides = {
+    head: { name: "head", dir: root, summary: cli["head-summary"] ?? null, seconds: null, host: null },
+    base: { name: "base", dir: null, summary: cli["base-summary"] ?? null, seconds: null, host: null },
+  };
+  let cleanup = null;
+
+  try {
+    if (runBase) {
+      if (!base.commit) throw new UsageError("The base commit is not known. Use --base REF.");
+      const temp = mkdtempSync("/tmp/coverage-diff-");
+      baseTree = { root, temp, dir: join(temp, "base") };
+      git(["worktree", "add", "--quiet", "--detach", baseTree.dir, base.commit], root);
+      sides.base.dir = baseTree.dir;
+    }
+    const hosts = chooseHosts(cli.host, runHead, runBase);
+    const headJob = () => runSide(sides.head, hosts.head, join(workDir, "head.log"));
+    const baseJob = async () => {
+      try {
+        await runSide(sides.base, hosts.base, join(workDir, "base.log"));
+        // Keep a copy of the two reports: the base worktree goes away at the end of the run.
+        const saved = join(workDir, "base", "coverage-summary.json");
+        mkdirSync(dirname(saved), { recursive: true });
+        copyFileSync(sides.base.summary, saved);
+        copyFileSync(finalFileOf(sides.base.summary), finalFileOf(saved));
+        sides.base.summary = saved;
+      } finally {
+        cleanup = removeRemoteCopy(baseTree, sides.base.host ?? hosts.base, join(workDir, "cleanup.log"));
+      }
+    };
+    const errors = [];
+    const attempt = async (work) => {
+      try {
+        await work();
+      } catch (error) {
+        errors.push(error);
+      }
+    };
+    if (hosts.parallel) {
+      await Promise.all([attempt(headJob), attempt(baseJob)]);
+    } else {
+      if (runHead) await attempt(headJob);
+      if (runBase && errors.length === 0) await attempt(baseJob);
+    }
+    if (errors.length > 0) throw errors[0];
+
+    const tracked = new Set([...headFiles, ...baseFiles]);
+    const wanted = new Set(guard.keys());
+    const baseSide = loadSide(sides.base.summary, tracked, wanted);
+    const headSide = loadSide(sides.head.summary, tracked, wanted);
+    const baseEntries = baseSide.entries;
+    const headEntries = headSide.entries;
+    const rows = compare(baseEntries, headEntries, guard, cli.epsilon, { base: baseSide.locations, head: headSide.locations });
+    const missing = [...guard.keys()].filter((path) => !baseEntries.has(path) && !headEntries.has(path));
+    const failed = rows.filter((row) => row.guarded && (row.flag === "LOST" || row.flag === "REMOVED"));
+    const totals = {
+      base: { lines: sum(baseEntries, "lines"), branches: sum(baseEntries, "branches") },
+      head: { lines: sum(headEntries, "lines"), branches: sum(headEntries, "branches") },
+    };
+    // How many covered locations of the guarded files the two runs share by position (see MIN_MATCHED_SHARE).
+    const matched = rows.reduce((total, row) => total + row.matched, 0);
+    const unmatched = rows.reduce((total, row) => total + row.unmatched, 0);
+    const covered = matched + unmatched;
+    const share = covered === 0 ? 1 : matched / covered;
+    const comparison = { covered, matched, unmatched, share, comparable: share >= MIN_MATCHED_SHARE };
+    const short = (commit) => commit.slice(0, 7);
+    const fromFile = (file) => `the summary file \`${basename(file)}\``;
+    const baseLabel = cli["base-summary"] !== undefined ? fromFile(cli["base-summary"]) : `${base.label} (\`${short(base.commit)}\`)`;
+    const headLabel = cli["head-summary"] !== undefined ? fromFile(cli["head-summary"]) : `\`${short(headCommit)}\`${dirty ? " with the uncommitted changes of the worktree" : ""}`;
+    const markdown = render({ baseLabel, headLabel, epsilon: cli.epsilon, totals, rows, missing, failures: failed, comparison });
+    process.stdout.write(`${markdown}\n`);
+    if (cli["md-out"] !== undefined) writeOutput(cli["md-out"], `${markdown}\n`);
+    const exit = failed.length > 0 || missing.length > 0 ? EXIT_DROP : comparison.comparable ? EXIT_OK : EXIT_RUN;
+    if (cli["json-out"] !== undefined) {
+      const side = (info, commit) => ({ commit, summary: info.summary, final: finalFileOf(info.summary), host: info.host, seconds: info.seconds, ran: info.seconds !== null });
+      const json = {
+        base: side(sides.base, base.commit),
+        head: { ...side(sides.head, headCommit), uncommitted_changes: dirty },
+        epsilon: cli.epsilon,
+        totals,
+        comparison,
+        guard: {
+          file: guardFile,
+          files: guard.size,
+          changed: rows.filter((row) => row.guarded && row.changed).length,
+          dropped: failed.map((row) => row.path),
+          lost_locations: rows.filter((row) => row.guarded && row.lost.length > 0).map((row) => ({ path: row.path, locations: row.lost, unmatched: row.unmatched })),
+          missing_in_both_summaries: missing,
+        },
+        files: rows.map((row) => ({ path: row.path, guarded: row.guarded, area: row.area, flag: row.flag, changed: row.changed, base: row.base, head: row.head, delta: row.delta, lost: row.lost.length, matched: row.matched, unmatched: row.unmatched })),
+        exit,
+      };
+      writeOutput(cli["json-out"], `${JSON.stringify(json, null, 2)}\n`);
+    }
+    return exit;
+  } finally {
+    if (cleanup) await cleanup;
+    cleanLocal();
+  }
+}
+
+process.on("exit", cleanLocal);
+
+for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
+  process.on(signal, () => {
+    interrupted = true;
+    process.exitCode = code;
+    // The `finally` block of main() removes the base worktree when the children have ended.
+    for (const child of children) child.kill("SIGTERM");
+  });
+}
+
+main().then(
+  (code) => {
+    if (!interrupted) process.exitCode = code;
+  },
+  (error) => {
+    if (interrupted) return;
+    if (error instanceof UsageError) {
+      note(error.message);
+      process.exitCode = EXIT_USAGE;
+    } else if (error instanceof RunError) {
+      note(error.message);
+      process.exitCode = EXIT_RUN;
+    } else {
+      note(`Unexpected error: ${error?.stack ?? error}`);
+      process.exitCode = EXIT_RUN;
+    }
+  },
+);
