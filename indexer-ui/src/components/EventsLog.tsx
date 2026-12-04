@@ -10,12 +10,12 @@
  *   - event-type-badge                — pill with the event type text
  *   - event-filter-chip-<type>        — chip per distinct type
  *
- * Auto-scroll: on each new event we call scrollIntoView on the bottom anchor
- * (best-effort; happy-dom no-ops, but the call is made so the test's
- * `scrollTop >= 0` invariant trivially holds).
+ * No auto-scroll: the newest event is the first row, so it shows without one.
+ * scrollIntoView scrolls the window too, and an event comes with each block,
+ * so a scroll on each event pulls the page back to this panel again and again.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { useSSE } from "../hooks/useSSE.js";
 import type { ChainEvent } from "../api/sse.js";
 
@@ -54,24 +54,6 @@ export default function EventsLog() {
     }
     return out;
   }, [events]);
-
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const anchorRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (events.length === 0) return;
-    // Best-effort autoscroll. happy-dom implements scrollIntoView as a no-op.
-    if (anchorRef.current && typeof anchorRef.current.scrollIntoView === "function") {
-      try {
-        anchorRef.current.scrollIntoView({ behavior: "smooth", block: "end" });
-      } catch { /* noop */ }
-    }
-    if (containerRef.current) {
-      try {
-        containerRef.current.scrollTop = containerRef.current.scrollHeight;
-      } catch { /* noop */ }
-    }
-  }, [events.length]);
 
   const toggleFilter = (type: string): void => {
     setActiveType((prev) => (prev === type ? null : type));
@@ -114,7 +96,6 @@ export default function EventsLog() {
       </div>
       <div
         data-testid="events-log"
-        ref={containerRef}
         className="max-h-96 overflow-y-auto rounded border border-gray-100"
       >
         {filtered.length === 0 ? (
@@ -139,7 +120,6 @@ export default function EventsLog() {
             ))}
           </ul>
         )}
-        <div ref={anchorRef} />
       </div>
     </div>
   );
