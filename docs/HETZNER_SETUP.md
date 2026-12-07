@@ -1,21 +1,31 @@
 # Hetzner Inference Supplier Fleet — Setup Runbook
 
-> **Status:** shipped; fleet trimmed 2026-08-21. Hetzner retired
+> **Status:** fleet retired 2026-12-07. No supplier uses Hetzner Inference
+> now. The Hetzner experiment ends on 2026-12-08 and the official product has
+> no Qwen models, so the four suppliers of section 1 were deregistered:
+> adverts retired on-chain, containers removed, identity records retired,
+> wallet balances sent to the treasury, DNS records and compose files
+> deleted. Their env files remain on the host. This runbook stays as the
+> record of that fleet and as the pattern for a supplier on an
+> OpenAI-compatible Chat Completions backend. A new supplier needs a new
+> compose file: copy another `deploy/mainnet/docker-compose.supplier-*.yml`
+> and set the `OPENAI_*` values of section 6.
+>
+> **History:** shipped; fleet trimmed 2026-08-21. Hetzner retired
 > `Kimi-K2.7-Code`, `GLM-5.2-NVFP4`, and `DeepSeek-V4-Flash-0731` from
 > Inference (gone from `/v1/models`), so the 6 suppliers serving them were
 > deregistered (adverts retired on-chain, containers removed). `Qwen3.8-27B`
-> was added in their place, reusing the retired kimi-code wallets. Configures
-> mainnet supplier nodes that use **Hetzner Inference**
+> was added in their place, reusing the retired kimi-code wallets. Configured
+> mainnet supplier nodes that used **Hetzner Inference**
 > (`https://inference.hetzner.com`) as their **compute backend** for bonded
 > inference work commissioned on Vector. Config only — no code changes.
 >
 > **Hetzner notice (2026-11):** the Inference experiment becomes an official
 > product. The API moved from `https://inference.hetzner.com/api/v1` to
 > `https://inference.hetzner.com/v1`; the old URL fails after 2026-11-10. The
-> four suppliers use the new URL since 2026-11-04. The official product has
+> four suppliers used the new URL from 2026-11-04. The official product has
 > no Qwen models, and the experiment ends on 2026-12-08. All four suppliers
-> serve Qwen models, so they stop working on that date unless they move to
-> another model or backend.
+> served Qwen models, so they were retired the day before.
 
 ---
 
@@ -27,10 +37,10 @@ it explicitly with `LLM_BACKEND=openai`,
 Do not let the default native Responses mode select the wrong path. The
 supplier still exposes the marketplace Responses contract and translates
 supported text and function Items for Hetzner. There is no HTTP fallback.
-This is the compatibility pattern for all four Hetzner suppliers.
+This was the compatibility pattern of all four Hetzner suppliers.
 
-One supplier per (model × capability) — both the one-off
-`llm.text.generate.v1` and the multi-turn `llm.chat.v1` capability:
+Until 2026-12-07 the fleet had one supplier per (model × capability) — both
+the one-off `llm.text.generate.v1` and the multi-turn `llm.chat.v1` capability:
 
 | Supplier name | Model (on-chain + API param, verbatim) | Capability | Advert max_output_tokens |
 |---|---|---|---|
@@ -42,7 +52,7 @@ One supplier per (model × capability) — both the one-off
 Deregistered 2026-08-21 (models dropped by Hetzner): `kimi-code`,
 `kimi-code-chat` (`Kimi-K2.7-Code`), `glm`, `glm-chat` (`GLM-5.2-NVFP4`),
 `ds-flash-htz`, `ds-flash-htz-chat` (`DeepSeek-V4-Flash-0731`). The qwen38
-pair reuses the kimi-code / kimi-code-chat wallets; the other four wallets
+pair reused the kimi-code / kimi-code-chat wallets; the other four wallets
 still hold funds and their env files remain on the host.
 
 Shared advert parameters: price **200000 lovelace (0.2 AP3X)** flat per job,
