@@ -10,14 +10,14 @@
     "@marketplace/shared": "workspace:*",
     "better-sqlite3": "^13.2.0",
     "express": "^4.22.3",
-    "ws": "^8.23.0"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.12",
     "@types/eventsource": "^1.1.15",
     "@types/express": "^5.0.3",
     "@types/supertest": "^6.0.2",
-    "@types/ws": "^8.5.13",
+    "@types/ws": "^8.18.2",
     "eventsource": "^2.0.2",
     "supertest": "^7.0.0",
     "typescript": "^7.0.2"
