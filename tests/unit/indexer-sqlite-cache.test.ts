@@ -19,6 +19,7 @@ import {
   SAMPLE_POSTED_AT,
 } from "../fixtures/indexer-side/sample-blocks.js";
 import { makeAdvertRow, makeEscrowRow } from "../fixtures/indexer-side/rows.js";
+import { nightly } from "../depth.js";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -347,6 +348,54 @@ describe("SqliteCache — escrow lineage", () => {
 
     expect(lineage?.rows[0].spent_tx).toBe(spendTx);
     expect(lineage?.terminal).toBeNull();
+  });
+
+  // 2026-12-04: a lineage read looked at each escrow row of the supplier key for each step. The jobs record of an agent with
+  // 1,000 jobs and 14,000 rows of its key took 48 s, and the indexer answered no request in that time. Only the night checks
+  // the time.
+  it("reads a lineage in a time that does not grow with the other escrows of the supplier key", () => {
+    const cache = open();
+    const others = nightly ? 30_000 : 3;
+    const reads = nightly ? 400 : 1;
+    cache.transaction(() => {
+      for (let i = 0; i < others; i += 1) {
+        const tx = i.toString(16).padStart(64, "0");
+        insertEscrowState(cache, makeEscrowRow({ utxo_ref: `${tx}#0`, prompt_hash: tx }), 50, tx);
+      }
+    });
+    const [openTx, claimTx, submitTx, acceptTx] = ["c1", "c2", "c3", "c4"].map((byte) => byte.repeat(32));
+    const escrow = makeEscrowRow({ utxo_ref: `${openTx}#0` });
+    const claimed = { ...escrow, utxo_ref: `${claimTx}#0`, state: "Claimed" };
+    const submitted = {
+      ...escrow,
+      utxo_ref: `${submitTx}#0`,
+      state: "Submitted",
+      submitted_at: SAMPLE_POSTED_AT + 1_000,
+      result_receipt_hash: "e".repeat(64),
+    };
+    insertEscrowState(cache, escrow, 100, openTx);
+    cache.spendUtxo(escrow.utxo_ref, 200, claimTx);
+    insertEscrowState(cache, claimed, 200, claimTx);
+    cache.spendUtxo(claimed.utxo_ref, 300, submitTx);
+    insertEscrowState(cache, submitted, 300, submitTx);
+    cache.spendUtxo(submitted.utxo_ref, 400, acceptTx);
+    cache.appendEvent({
+      type: "AcceptEscrow",
+      slot: 400,
+      tx_hash: acceptTx,
+      utxo_ref: submitted.utxo_ref,
+      datum_hex: submitted.datum_hex,
+      metadata_json: "{}",
+      rolled_back: 0,
+    });
+
+    const started = performance.now();
+    let lineage = cache.getEscrowLineage(escrow.utxo_ref);
+    for (let read = 1; read < reads; read += 1) lineage = cache.getEscrowLineage(escrow.utxo_ref);
+    if (nightly) expect(performance.now() - started).toBeLessThan(1_000);
+
+    expect(lineage?.rows.map((row) => row.utxo_ref)).toEqual([escrow.utxo_ref, claimed.utxo_ref, submitted.utxo_ref]);
+    expect(lineage?.terminal).toEqual({ type: "AcceptEscrow", tx_hash: acceptTx });
   });
 });
 
