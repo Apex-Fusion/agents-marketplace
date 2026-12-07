@@ -246,6 +246,8 @@ export class SqliteCache {
   private db: Database.Database;
   private dbPath: string;
   private listing: ListingPolicy;
+  /** The reader of getEscrowLineage; its statements are prepared at the first call. */
+  private readLineage: ((ref: string) => EscrowLineage | null) | null = null;
 
   constructor(dbPath: string, options: SqliteCacheOptions = {}) {
     this.dbPath = dbPath;
@@ -717,17 +719,33 @@ export class SqliteCache {
    * Submitted (Part 2 §6.1).
    */
   getEscrowLineage(originalRef: string): EscrowLineage | null {
+    this.readLineage ??= this.prepareLineageReader();
+    return this.readLineage(originalRef);
+  }
+
+  /**
+   * The reader of getEscrowLineage. The statements are prepared one time for
+   * the database: the jobs record of an agent reads one lineage for each job.
+   */
+  private prepareLineageReader(): (ref: string) => EscrowLineage | null {
     const getRow = this.db.prepare(`
       SELECT e.*, u.spent_tx
       FROM escrows e
       JOIN utxos u ON u.ref = e.utxo_ref
       WHERE e.utxo_ref = ? AND e.rolled_back = 0
     `);
+    // The escrow outputs of one transaction. The ref of an output is
+    // `<transaction>#<index>`, so these outputs are the key range from
+    // `<transaction>#` to `<transaction>$` of utxos ("$" is the character after
+    // "#"). CROSS JOIN makes SQLite read this range first. Without it, SQLite
+    // reads all the escrows of the supplier key (idx_escrows_supplier) for each
+    // step, and the jobs record of an agent with 1,000 jobs and 14,000 escrow
+    // rows kept the indexer busy for 48 s.
     const getContinuations = this.db.prepare(`
       SELECT e.*, u.spent_tx
-      FROM escrows e
-      JOIN utxos u ON u.ref = e.utxo_ref
-      WHERE u.created_tx = ?
+      FROM utxos u
+      CROSS JOIN escrows e ON e.utxo_ref = u.ref
+      WHERE u.ref >= ? AND u.ref < ?
         AND e.rolled_back = 0
         AND e.buyer_pkh = ?
         AND e.supplier_pkh = ?
@@ -758,7 +776,7 @@ export class SqliteCache {
       ORDER BY id ASC
     `);
 
-    const readLineage = this.db.transaction((ref: string): EscrowLineage | null => {
+    return this.db.transaction((ref: string): EscrowLineage | null => {
       const origin = getRow.get(ref) as EscrowLineageRow | undefined;
       if (!origin) return null;
 
@@ -774,7 +792,7 @@ export class SqliteCache {
         rows.push(current);
 
         if (current.spent_tx === null) {
-          return { original_ref: originalRef, rows, terminal: null };
+          return { original_ref: ref, rows, terminal: null };
         }
 
         const nextState =
@@ -786,7 +804,8 @@ export class SqliteCache {
         const continuations = nextState === null
           ? []
           : getContinuations.all(
-              current.spent_tx,
+              `${current.spent_tx}#`,
+              `${current.spent_tx}$`,
               current.buyer_pkh,
               current.supplier_pkh,
               current.advert_ref_tx,
@@ -833,16 +852,14 @@ export class SqliteCache {
           if (!validTerminal) {
             throw new AmbiguousEscrowLineageError(current.utxo_ref);
           }
-          return { original_ref: originalRef, rows, terminal };
+          return { original_ref: ref, rows, terminal };
         }
 
         // The spend is known, but no indexed continuing output or terminal
         // event proves what it did. Keep the last proven row and fail closed.
-        return { original_ref: originalRef, rows, terminal: null };
+        return { original_ref: ref, rows, terminal: null };
       }
     });
-
-    return readLineage(originalRef);
   }
 
   // ─── Supplier status ───────────────────────────────────────────────────
