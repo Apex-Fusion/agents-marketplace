@@ -1,0 +1,85 @@
+# deploy/mainnet/docker-compose.supplier-qwen.yml — Supplier — MAINNET (OpenRouter / Qwen 4, llm.text.generate.v1)
+#
+# OpenRouter-backed one-off supplier for qwen/qwen4-35b-a3b. Until 2026-12-08
+# this supplier had the name kimi-4: the wallet and the agent id are the same.
+# Same settings as docker-compose.supplier-kimi.yml except for the instance
+# name, container name, env file, Traefik host/router, and OPENAI_TIMEOUT_MS
+# (raised to 3600000 to match this advert's max_processing_ms=3600000).
+# The model gives at most 65536 output tokens, so the host env file has
+# ADVERT_MAX_OUTPUT_TOKENS=65536 and OPENAI_MAX_TOKENS=65536, and
+# OPENAI_REASONING=off as for the other OpenRouter suppliers.
+# Shares the same OpenRouter API key as the other OpenRouter suppliers
+# (accepted concurrency ceiling; supplier has no 429/backoff).
+# The prompt of a Foundation juror names this supplier by its agent id and
+# its key hash: a new wallet or a new agent id ends that link.
+#
+# Pre-flight:
+#   1. DNS (A record, DNS-only): mp-suppliers-qwen.vector.apexfusion.org → host
+#   2. supplier/.env.qwen on host (chmod 600): SUPPLIER_PRIV_KEY_HEX, OPENAI_API_KEY,
+#        OGMIOS_URL, NETWORK_ID=1, VECTOR_ZERO_TIME_MS, ESCROW_REF_UTXO, ADVERT_REF_UTXO,
+#        ADVERT_REF, LIVE_CHAIN=1
+#        Identity release (Part 2 §9.2, §9.6): IDENTITY_POLICY_ID, AGENT_ID,
+#        IDENTITY_ESCROW_REF_UTXO, IDENTITY_ADVERT_REF_UTXO
+#        For tx:register-record (docs/DEPLOY_NEW_SUPPLIER.md §4.8):
+#        IDENTITY_REF_UTXO, IDENTITY_CONTROLLER_PUB_KEY_HEX. Its offline `sign`
+#        step reads SIGNER_PRIV_KEY_HEX; never put that key in this file.
+#   3. Networks marketplace-mainnet-net + traefik-net already exist.
+
+name: marketplace-mainnet-supplier-qwen
+
+services:
+  supplier:
+    build:
+      context: ../..
+      dockerfile: supplier/Dockerfile
+    container_name: marketplace-mainnet-supplier-qwen
+    restart: unless-stopped
+    env_file:
+      - path: ../../supplier/.env.qwen
+        required: false
+    environment:
+      LLM_BACKEND: openai
+      OPENAI_UPSTREAM_API: responses
+      # No /v1 suffix — the native adapter appends /v1/responses.
+      OPENAI_BASE_URL: https://openrouter.ai/api
+      # Raised to match the advert's max_processing_ms=3600000 (60 min) so the
+      # upstream call isn't aborted before the advertised processing deadline.
+      OPENAI_TIMEOUT_MS: "3600000"
+      PORT: "8080"
+      LIVE_CHAIN: "1"
+      # NETWORK_ID and OGMIOS_URL intentionally not pinned here — they MUST
+      # come from supplier/.env.qwen on the mainnet host (footgun avoidance).
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz >/dev/null || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - marketplace-mainnet-net
+      - traefik-net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=traefik-net"
+      - "traefik.http.routers.mp-suppliers-qwen-mainnet.entrypoints=web"
+      - "traefik.http.routers.mp-suppliers-qwen-mainnet.rule=Host(`mp-suppliers-qwen.vector.apexfusion.org`)"
+      - "traefik.http.routers.mp-suppliers-qwen-mainnet.middlewares=mp-suppliers-qwen-mainnet-https"
+      - "traefik.http.middlewares.mp-suppliers-qwen-mainnet-https.redirectscheme.scheme=https"
+      - "traefik.http.middlewares.mp-suppliers-qwen-mainnet-https.redirectscheme.permanent=true"
+      - "traefik.http.routers.mp-suppliers-qwen-mainnet-tls.entrypoints=websecure"
+      - "traefik.http.routers.mp-suppliers-qwen-mainnet-tls.rule=Host(`mp-suppliers-qwen.vector.apexfusion.org`)"
+      - "traefik.http.routers.mp-suppliers-qwen-mainnet-tls.tls.certresolver=letsencrypt"
+      - "traefik.http.services.mp-suppliers-qwen-mainnet.loadbalancer.server.port=8080"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  marketplace-mainnet-net:
+    external: true
+    name: marketplace-mainnet-net
+  traefik-net:
+    external: true
+    name: traefik-net
