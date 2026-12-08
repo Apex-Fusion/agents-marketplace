@@ -17,10 +17,10 @@
   },
   "dependencies": {
     "@noble/hashes": "^1.8.0",
-    "ws": "^8.23.0"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
-    "@types/ws": "^8.5.13",
+    "@types/ws": "^8.18.2",
     "tsx": "^4.19.0",
     "typescript": "^7.0.2"
   }
