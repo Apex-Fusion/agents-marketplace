@@ -17,7 +17,7 @@ describe("listRecords (status-list index, Part 2 Section 8.6)", () => {
     b.register(native, identityDatum(), { height: 250 });
     b.legacyRegister(late, legacyDatum(), { height: CUTOFF_HEIGHT + 10, vkeys: [LEGACY_OWNER] });
     b.adopt(adopted, identityDatum(), { height: 600 });
-    b.register(fresh, identityDatum(), { height: 990 });
+    b.register(fresh, identityDatum(), { height: 998 });
     b.legacyDeregister(legacyB, { height: 700 });
 
     const list = await resolverFor(b).listRecords();
@@ -27,7 +27,7 @@ describe("listRecords (status-list index, Part 2 Section 8.6)", () => {
       [legacyB, "legacy", 200, 1, 1],
       [native, "native", 250, 0, 2],
       [adopted, "adopted", 300, 0, 3],
-      [fresh, "native", 990, 0, null],
+      [fresh, "native", 998, 0, null],
     ]);
     expect(list.entries[0]!.firstMint).toMatchObject({ outputIndex: 0, slot: 2000, confirmations: 800 });
   });

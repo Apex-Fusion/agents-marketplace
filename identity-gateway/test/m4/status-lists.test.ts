@@ -1,6 +1,6 @@
 // Status lists (Part 2 Sections 8.4 and 8.6): the Token Status List and the Bitstring Status List
 // give each indexed identifier the status of its view without options: revocation for Revoked and
-// Retired (only after 30 confirmations), suspension for every Suspended reason.
+// Retired (only after 3 confirmations), suspension for every Suspended reason.
 
 import { gunzipSync, inflateSync } from "node:zlib";
 import { afterEach, describe, expect, test } from "vitest";
@@ -81,8 +81,8 @@ function ledger(): LedgerBuilder {
   b.update(R.retiredParent, tombstoneOf(identityDatum(), { type: "Retired", at: timeAt(340), successor: null }), { height: 340 });
   b.moveOut(R.notAuthentic, { height: 400 });
   b.legacyRegister(R.legacyLate, legacyDatum(), { height: 600 });
-  b.update(R.pending, tombstoneOf(identityDatum(), revocation(990)), { height: 990 });
-  b.register(R.unconfirmed, identityDatum(), { height: 990 });
+  b.update(R.pending, tombstoneOf(identityDatum(), revocation(999)), { height: 999 });
+  b.register(R.unconfirmed, identityDatum(), { height: 999 });
   return b;
 }
 
@@ -143,15 +143,15 @@ describe("status values", () => {
     expect(tsl.values(index.size + 5)).toBe(STATUS.valid);
   });
 
-  test("the revocation bit waits for 30 confirmations; until then the end shows as a suspension", async () => {
+  test("the revocation bit waits for 3 confirmations; until then the end shows as a suspension", async () => {
     const b = ledger();
     const h = await startGateway(b);
     const i = (await indices(h)).get(R.pending)!;
     let bsl = await bitstringList(h);
     expect([bsl.bit(i), bsl.bit(LIST_SIZE + i)]).toEqual([0, 1]);
     expect((await tokenStatusList(h)).values(i)).toBe(STATUS.suspended);
-    b.tip(1020);
-    h.now = timeAt(1020) + 10_000;
+    b.tip(1002);
+    h.now = timeAt(1002) + 10_000;
     await h.services.statusLists.refresh();
     bsl = await bitstringList(h);
     expect([bsl.bit(i), bsl.bit(LIST_SIZE + i)]).toEqual([1, 0]);
@@ -269,7 +269,7 @@ describe("builds", () => {
     expect(reads(h, "policyAssets")).toBe(2);
   });
 
-  test("a build reads the tip once; the next build reads again only records whose tokens moved or whose newest transaction has fewer than 30 confirmations", async () => {
+  test("a build reads the tip once; the next build reads again only records whose tokens moved or whose newest transaction has fewer than 3 confirmations", async () => {
     const b = ledger();
     const h = await startGateway(b);
     await h.services.statusLists.refresh();
@@ -277,14 +277,14 @@ describe("builds", () => {
     // Each indexed record once (the parents of the subagents are indexed records); two token histories each.
     expect(reads(h, "assetTxHashes")).toBe(2 * EXPECTED.length);
 
-    // A new block without a record change: only R.pending is read again (its revocation at height 990 has 11 confirmations).
+    // A new block without a record change: only R.pending is read again (its revocation at height 999 has 2 confirmations).
     b.tip(1001);
     h.now += 61_000;
     await h.services.statusLists.refresh();
     expect([reads(h, "tip"), reads(h, "assetHolders"), reads(h, "assetTxHashes")]).toEqual([2, 2, 2 * EXPECTED.length + 2]);
 
     // R.active is revoked. The next build reads it again, and R.unconfirmed for the first time: with
-    // 50 confirmations, its mint gets an index. R.pending (50 confirmations too) is not read again.
+    // 41 confirmations, its mint gets an index. R.pending (41 confirmations too) is not read again.
     b.update(R.active, tombstoneOf(identityDatum(), revocation(1002)), { height: 1002 });
     b.tip(1040);
     h.now = timeAt(1040) + 10_000;

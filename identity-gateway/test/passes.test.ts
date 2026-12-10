@@ -1,7 +1,7 @@
 // Passes over every record (resolver.ts, history-store.ts): `currentRecord(id, list)` and
 // `currentStatus(id, list)` read every record as of the list's tip, with the results of fresh reads.
 // Ledger reads are kept between passes; a pass reads a record again when its token holders changed,
-// when its newest transaction has fewer than 30 confirmations, or when no output holds its tokens.
+// when its newest transaction has fewer than 3 confirmations, or when no output holds its tokens.
 
 import { describe, expect, test } from "vitest";
 import { PassFailed, VectorResolver } from "../src/resolve/resolver.js";
@@ -67,12 +67,12 @@ describe("passes", () => {
     expect(run.pass).toEqual(run.fresh);
     expect(run.reads).toBe(1);
 
-    // OTHER is revoked at height 1002: it is read again while its newest transaction has fewer than 30 confirmations.
+    // OTHER is revoked at height 1002: it is read again while its newest transaction has fewer than 3 confirmations.
     b.update(OTHER, revoked(1002), { height: 1002 });
     for (const [tip, reads] of [
-      [1010, 2],
-      [1020, 2],
-      [1040, 1],
+      [1003, 2],
+      [1004, 2],
+      [1005, 1],
     ] as const) {
       b.tip(tip);
       run = await passAndFresh(b, resolver);

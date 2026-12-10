@@ -291,7 +291,7 @@ describe("delegation tokens: refused chains", () => {
     ["the DPoP key is not the delegate key", {}, { dpopKey: OTHER }, /DPoP proof key is not the delegate_key/],
     ["a P-256 DPoP key", {}, { dpopKey: p256TestKey(87) }, /DPoP proof key is not the delegate_key/],
     ["the subject is not the delegate", {}, { subjectKey: OWNER_AUTH, subjectId: OWNER, dpopKey: DELEGATE_KEY }, /not the delegate of the delegation/],
-    ["the leaf has fewer than 30 confirmations", { leafHeight: 990 }, {}, /fewer than 30 confirmations/],
+    ["the leaf has fewer than 3 confirmations", { leafHeight: 998 }, {}, /fewer than 3 confirmations/],
     ["a link names another delegator", { leaf: leaf({ delegator: { type: "Agent", id: OTHER_AGENT } }) }, {}, /not made by the delegate of its parent/],
     ["a principal key below the root", { leaf: leaf({ delegator: { type: "PrincipalKey", hash: PRINCIPAL.keyHash, organisation: null } }) }, {}, /not made by the delegate of its parent/],
     ["a wrong depth", { leaf: leaf({ depth: 3 }) }, {}, /wrong depth/],

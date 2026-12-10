@@ -322,7 +322,7 @@ export interface MetadataInput {
 export function buildMetadata(input: MetadataInput): DidDocumentMetadata {
   const { history, base, view, effective, facts } = input;
   const next = history.versions[base.number + 1];
-  // A version with fewer than 30 confirmations can still move to another block. It is not a next version yet.
+  // A version with fewer than 3 confirmations can still move to another block. It is not a next version yet.
   const nextConfirmed = next !== undefined && next.made.confirmations >= CONFIRMATION_DEPTH ? next : undefined;
   const statusFields =
     view.kind === "identity"

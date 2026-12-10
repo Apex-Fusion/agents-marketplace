@@ -218,19 +218,21 @@ most 8. `othersCount` counts the other attestations about the agent that count. 
 the members and the counting rule.
 
 - **Read.** A background check reads the tip every `ATTESTATION_REFRESH_SECONDS` (30): one Koios call.
-  When the tip is new, one more call asks whether the attestation address had a transaction since 30
+  When the tip is new, one more call asks whether the attestation address had a transaction since 3
   blocks before the tip of the list. With none, the list moves to the new tip. Otherwise the check
   reads every output at the attestation address that holds one token of the attestation policy: one call
   that checks the limit, then one call for each 1,000 outputs. The gateway keeps one list, and keeps one
   output for each token. A request makes no Koios call for attestations: it applies the counting rule to
   that list at its own tip height and tip block time.
-- **Lag.** A new attestation counts after 30 confirmations of its output, so two gateways at the same tip
-  that both show the member show it. A revocation, a contest or a withdrawal can show on one gateway up
-  to 29 blocks later than on another. A contest makes a new output, so the attestation is hidden until
-  that output has 30 confirmations.
+- **Lag.** A new attestation counts after 3 confirmations of its output and appears at the next
+  background refresh tick (up to `ATTESTATION_REFRESH_SECONDS`, default 30 s). A revocation, a
+  contest or a withdrawal can show on one gateway later than on another until the next refresh, or
+  up to 29 blocks when a read fails. A contest makes a new output, so the attestation is hidden until
+  that output has 3 confirmations.
 - **Limits.** When more than 5,000 attestation outputs exist, the read stops before the download, and the
-  next try comes after 10 minutes. A list that is 30 or more blocks behind the tip of a request is not
-  used, so a failed read leaves out the member for every agent once the list is 30 blocks behind.
+  next try comes after 10 minutes. A cached list stays usable while fewer than 30 blocks behind the
+  tip of a request, so a failed read leaves out the member for every agent once the list is 30 blocks
+  behind.
 - **Not checked.** The resolver does not fetch the document, does not verify the envelope signature and
   does not check the standing of the issuer. A verifier does that with the token that `id` names.
 - **Cards.** The A2A card and the AI Catalog use the same list (see "Renderings").
@@ -299,7 +301,7 @@ tokens are in memory: a restart makes earlier tokens and nonces inactive. A sing
 store only after the request authenticated, and the store keeps a 128-bit digest of each value.
 
 A delegation token needs the whole chain to pass the use checks of Part 2 Section 5.2, as the
-delegation contract applies them: each delegation is authentic, unspent and has 30 confirmations;
+delegation contract applies them: each delegation is authentic, unspent and has 3 confirmations;
 each delegator agent and the delegate are Active; the delegate key of the delegation and of every
 ancestor link is still a listed Ed25519 key of its delegate with the delegation purpose, so the
 removal of a key ends every sub-delegation that this key signed; the time is inside the period of
@@ -328,9 +330,9 @@ The lists are back at the first step or build that reads a tip that is less than
 The lists follow the chain. Every `STATUS_LIST_FOLLOW_SECONDS` (10 s) the timer runs a follow step. A
 step makes 5 Koios calls (the tip, two asset indexes, two holder pages) and 3 more for each record
 that it reads again. A record is read again when its tokens moved, when its newest transaction has
-fewer than 30 confirmations, or when no output holds its tokens. A record with the status Revoked or
+fewer than 3 confirmations, or when no output holds its tokens. A record with the status Revoked or
 Retired is final: a step does not read it. The status is the status of the resolver, so the end of a
-record and the lift of a hold show after 30 confirmations, and a subagent follows its parent.
+record and the lift of a hold show after 3 confirmations, and a subagent follows its parent.
 
 A change shows in the lists after its block is at the tip of the ledger source (Koios). With the
 default settings, these are the bounds:
@@ -339,8 +341,8 @@ default settings, these are the bounds:
 |---|---|---|---|
 | A hold (controller, party or Module-1) | suspension bit set | 6 s | 16 s (11 s when no full build runs) |
 | A hold that ends by time | suspension bit cleared | not given | 24 s after its end time |
-| The lift of a hold | suspension bit cleared | 122 s | 256 s |
-| A revocation or a retirement | suspension bit set, then revocation bit set and suspension bit cleared | 6 s, then 122 s | 16 s, then 256 s |
+| The lift of a hold | suspension bit cleared | 18 s | 40 s |
+| A revocation or a retirement | suspension bit set, then revocation bit set and suspension bit cleared | 6 s, then 18 s | 16 s, then 40 s |
 
 A change of a parent shows for each subagent with the same bounds as for the parent. The numbers are
 computed from the settings in force and from planning values for the time of a step and the time
@@ -356,10 +358,10 @@ When the steps fail, the lists keep their last state, and a full build repairs t
 builds, the build interval and one tick of the timer: 2 × the time of a build +
 `STATUS_LIST_BACKGROUND_REFRESH_SECONDS` + 10 s. With a build of 474 s (the longest that was
 measured) and the default interval, a hold shows in at most 1,558 s, and a lift or a revocation in at
-most 1,798 s (computed).
+most 1,582 s (computed).
 
 In a rare case, the records do not fit the lists any more. This happens after a rollback of more than
-30 blocks, or when Koios gives an answer that misses a record: an index changes, or a record leaves
+3 blocks, or when Koios gives an answer that misses a record: an index changes, or a record leaves
 the list. The steps cannot go on then. The lists stay valid and keep their last good state: no bit
 changes, and `iat` does not move. A repair build reads every record again. It starts as soon as no
 build runs, and after a failed build it waits one refresh interval. The table gives the bound for the
@@ -498,7 +500,7 @@ tip of that list. Passes keep their ledger reads (`src/resolve/history-store.ts`
 history, a pass reads the outputs that hold the tokens of all its records (`asset_utxos`, 1,000
 assets in one request). A transaction that mints, moves or burns a token spends or makes such an
 output, so a pass reads a record again only when the holders of its tokens changed, when its newest
-transaction has fewer than 30 confirmations, or when no output holds its tokens. A read that started
+transaction has fewer than 3 confirmations, or when no output holds its tokens. A read that started
 before a pass read its tip serves that pass only when the holders vouch for it. `main.ts` gives the
 scan and the M4 services one resolver, so they share these reads; the request path has its own
 resolver and cache. The timer of the status lists starts one full pass in each background interval,
@@ -520,10 +522,10 @@ The legacy key search reads the blocks of a record's transactions newest first, 
 4 and so on up to 64 blocks. A window is one Koios read and one Ogmios session; in the session, a
 block that follows the previous one needs no new intersection. The search keeps the witnesses of each
 transaction that it read (by block hash and transaction ID) and, once the last output of the base
-version has 30 confirmations, its result. At most 4 sessions run at the same time. `main.ts` gives
+version has 3 confirmations, its result. At most 4 sessions run at the same time. `main.ts` gives
 its two resolvers one search, so they share these caches.
 
-`listRecords()` keeps each first mint with 30 confirmations between builds. It does not read the
+`listRecords()` keeps each first mint with 3 confirmations between builds. It does not read the
 mint of a legacy asset that Koios shows as created at or after the cutoff slot (`creation_time` of
 `policy_asset_mints`), unless the identity registry has the same name.
 
@@ -552,7 +554,7 @@ of `contracts/identity-marketplace/fixtures/`.
 | The log shows `the block time of the ledger tip is … s after the clock` | The clock of the host is wrong (use NTP), or the ledger source gives a tip from the future. The gateway does not use a tip whose block time is more than 60 s after its clock: no step and no build changes the lists, and the lists stay as they are until they expire. A host clock that is more than 60 s behind the chain keeps the first lists from ever coming (503 with `Retry-After: 5`). |
 | Legacy DIDs have no keys and `controllerKeyNotFound` | No vkey witness of the record's own token transactions has the owner hash (Part 1 Section 8.1). The key appears after the owner key signs a transaction of the record. |
 | 500 only for legacy DIDs | Ogmios is not reachable from the container. Check `OGMIOS_URL`. |
-| `NOT_FOUND` for a new record | A version shows after 30 confirmations. Wait, or check the mint with Koios. |
+| `NOT_FOUND` for a new record | A version shows after 3 confirmations. Wait, or check the mint with Koios. |
 | The process exits at start | A configuration value is invalid; the message names it (for example `IDENTITY_ADDRESS` that is not the address of `IDENTITY_POLICY_ID`). |
 | An agent is not in the catalogs, or its card is 404 "not listed (…)" | The reason names the failed condition of the listing rule (`notIndependent`, `notActive`, `notReachable`). For `notReachable`: the last detection failed, or the endpoint changed and the next scan has not checked it yet. Resolve the DID: `vectorProfile.protocol` and `vectorFetched` show the last successful detection. A host gets at most one fetch each minute, so a check of many agents on one host takes minutes. After a gateway start, every check starts again, because the facts are in memory. A card that goes live after a check is found by a later check: after 10 minutes at the earliest, then after longer waits. The log line `background check found no protocol at <host> (<reason>); the next check is in <n> minutes` names the reason. |
 | A web agent is not in the catalogs | The AI Catalog and ARD formats list A2A agent cards and MCP server cards only. Its other renderings (`did.json`, `oasf.json`, `registration.json`) work. |

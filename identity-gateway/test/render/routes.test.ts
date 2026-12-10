@@ -480,10 +480,10 @@ describe("GET /policy", () => {
       body: {
         listingRule: expect.stringContaining("independent"),
         fetchRules: expect.stringMatching(/public unicast.*checks again after 10 minutes, then after twice as long each time, but never later than a day after the last check\.$/),
-        confirmationRule: expect.stringContaining("30 confirmations"),
+        confirmationRule: expect.stringContaining("3 confirmations"),
         requestLog: "The gateway writes no request log. It logs errors without the requested DID.",
         accessLogRetention: CONFIG.accessLogRetention,
-        limits: { fetchMaxBytes: 1_048_576, fetchTimeoutSeconds: 10, fetchIntervalPerHostSeconds: 60, maxRedirects: 5, recheckSeconds: 86_400, firstRetrySeconds: 600, confirmations: 30 },
+        limits: { fetchMaxBytes: 1_048_576, fetchTimeoutSeconds: 10, fetchIntervalPerHostSeconds: 60, maxRedirects: 5, recheckSeconds: 86_400, firstRetrySeconds: 600, confirmations: 3 },
       },
     });
   });

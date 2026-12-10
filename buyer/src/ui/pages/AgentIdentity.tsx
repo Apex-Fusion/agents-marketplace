@@ -307,7 +307,7 @@ function AgentView({ did, vectorId }: { did: string; vectorId: string }) {
           <p className="mt-2 text-xs text-gray-500">A suspended agent cannot take marketplace work.</p>
           {pending.map((tx) => (
             <p key={tx} className="mt-1 text-xs text-amber-700">
-              Update pending, waits for 30 confirmations: <TxLink tx={tx} />
+              Update pending, waits for 3 confirmations: <TxLink tx={tx} />
             </p>
           ))}
         </div>
@@ -386,7 +386,7 @@ function AgentView({ did, vectorId }: { did: string; vectorId: string }) {
             <p>Issuer: <span className="break-all font-mono text-xs">{text(payload.issuer) ?? text(obj(payload.issuer)?.id) ?? "—"}</span></p>
             <p>Valid: {utc(text(payload.validFrom))} → {utc(text(payload.validUntil))}</p>
             {statusEntries.length === 0 ? (
-              <p className="text-amber-700">Status-list index pending (a new record gets its index after 30 confirmations, about 2 minutes).</p>
+              <p className="text-amber-700">Status-list index pending (a new record gets its index after 3 confirmations, about 15 seconds).</p>
             ) : (
               <ul className="space-y-1">
                 {statusEntries.map((entry, i) => {
@@ -411,7 +411,7 @@ function AgentView({ did, vectorId }: { did: string; vectorId: string }) {
         ) : credential.status === 409 || credential.status === 410 ? (
           <p className="text-sm text-gray-700">No credential: the agent is not active.</p>
         ) : credential.message?.includes("index") ? (
-          <p className="text-sm text-amber-700">Status-list index pending (a new record gets its index after 30 confirmations, about 2 minutes).</p>
+          <p className="text-sm text-amber-700">Status-list index pending (a new record gets its index after 3 confirmations, about 15 seconds).</p>
         ) : credential.status === 404 ? (
           <p className="text-sm text-gray-700">No credential: the DID is not registered.</p>
         ) : (

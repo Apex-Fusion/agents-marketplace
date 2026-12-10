@@ -1,9 +1,9 @@
 // Every identifier that resolves, in the ledger order of its first mint, with its status-list index
 // (Part 2 Section 8.6): legacy mints before the cutoff slot and identity-registry mints that are not
 // adoptions take indices from 0 in ledger order (block height, transaction index, output index). An
-// adopted record keeps the index of its legacy mint. A mint gets its index at 30 confirmations.
+// adopted record keeps the index of its legacy mint. A mint gets its index at 3 confirmations.
 //
-// The work of a build is bounded (Part 1 Section 9): a first mint with 30 confirmations is kept
+// The work of a build is bounded (Part 1 Section 9): a first mint with 3 confirmations is kept
 // between builds (it does not change), and a legacy asset that the asset index shows as first minted
 // at or after the cutoff slot is skipped before its mint is read (it gets no index), unless the
 // identity registry has the same name (an adoption keeps the index of its legacy mint).
@@ -29,7 +29,7 @@ export interface RecordListEntry {
   readonly origin: Origin;
   /** The first mint of the identifier: the legacy mint of a legacy or adopted record. */
   readonly firstMint: FirstMint;
-  /** Status-list index; null until the first mint has 30 confirmations. */
+  /** Status-list index; null until the first mint has 3 confirmations. */
   readonly statusListIndex: number | null;
 }
 
@@ -45,7 +45,7 @@ interface MintFacts extends Omit<FirstMint, "confirmations"> {
   readonly burnsLegacy: boolean;
 }
 
-/** First mints with 30 confirmations, by policy and asset name, kept between builds. */
+/** First mints with 3 confirmations, by policy and asset name, kept between builds. */
 export type FirstMintCache = Map<string, MintFacts>;
 
 function mintFacts(tx: LedgerTx, policyId: string, assetName: string, legacyPolicyId: string): MintFacts {

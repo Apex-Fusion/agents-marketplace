@@ -45,8 +45,8 @@ export const LEGACY_REGISTRY: Registry = {
   address: "addr1wxlp5z3fztdpsp6ha57dvx6khw82kqvgcxwu8s8rjykjcqghprf42",
 };
 
-/** Part 1 Section 2: a transaction with 30 or more confirmations is confirmed. */
-export const CONFIRMATION_DEPTH = 30;
+/** Part 1 Section 2: a transaction with 3 or more confirmations is confirmed. */
+export const CONFIRMATION_DEPTH = 3;
 
 /** Part 1 Section 5: subagent depth 1-4, so a record has at most four ancestors. */
 export const MAX_ANCESTORS = 4;

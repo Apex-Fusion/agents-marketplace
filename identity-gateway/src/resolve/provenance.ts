@@ -8,9 +8,9 @@
 //
 // An attestation counts when all of these are true:
 // - its newest output has CONFIRMATION_DEPTH confirmations. A new attestation, a revocation and a
-//   contest are each a new output. So a new attestation shows after 30 confirmations, and an
-//   attestation that was just revoked or contested does not show for 30 confirmations. A change
-//   that reduces what is shown takes effect at once, and a change that adds takes effect after 30
+//   contest are each a new output. So a new attestation shows after 3 confirmations, and an
+//   attestation that was just revoked or contested does not show for 3 confirmations. A change
+//   that reduces what is shown takes effect at once, and a change that adds takes effect after 3
 //   confirmations (Part 1 Section 7.2). A withdrawal burns the token, and the output is gone at once;
 // - its status is AttActive;
 // - the block time of the tip is inside its range. `valid_from` and `valid_until` are inside it.

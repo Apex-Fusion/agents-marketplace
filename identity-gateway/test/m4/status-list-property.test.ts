@@ -259,7 +259,7 @@ class World {
     return false;
   }
 
-  /** The block after which everything is final: every change has 30 confirmations and every hold has ended. */
+  /** The block after which everything is final: every change has 3 confirmations and every hold has ended. */
   settled(): number {
     return Math.max(this.last, this.tip) + 100;
   }

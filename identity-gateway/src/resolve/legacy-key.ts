@@ -12,7 +12,7 @@
 //   recently used entries go first). A block hash names the content of the block, so a later search
 //   reads only blocks that it has not read before.
 // - A result is kept by record, last owned output (block hash and transaction ID) and owner hash once
-//   that output has 30 confirmations. The block hash fixes every earlier block too, so the result
+//   that output has 3 confirmations. The block hash fixes every earlier block too, so the result
 //   cannot change.
 // - Searches with the same key share one read, and at most 4 window reads run at the same time.
 
