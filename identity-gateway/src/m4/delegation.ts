@@ -13,7 +13,7 @@
 // The gateway also checks the links of the chain (delegator = parent's delegate, depth, remaining,
 // narrower patterns and periods), which the contract checked when it created them.
 // Confirmations (Part 1 Section 7.2, applied to delegations): a delegation counts only when its
-// mint has 30 confirmations; an Undelegate or any spend of the output counts at once.
+// mint has 3 confirmations; an Undelegate or any spend of the output counts at once.
 
 import { hexToBytes } from "../codec/plutus-data.js";
 import type { ChainSource, ChainTip, LedgerTx } from "../chain/types.js";

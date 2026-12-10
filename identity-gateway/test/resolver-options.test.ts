@@ -123,7 +123,7 @@ describe("resolution options (Part 1 Section 7.1 step 2)", () => {
 
   test("versionId of a version that does not exist or is not confirmed is NOT_FOUND", async () => {
     const b = record();
-    b.update(ID, identityDatum({ keys: [] }), { height: 990 });
+    b.update(ID, identityDatum({ keys: [] }), { height: 998 });
     expect(errorType(await resolveIn(b, DID, { versionId: "1" }))).toBe("NOT_FOUND");
     expect(errorType(await resolveIn(b, DID, { versionId: "2" }))).toBe("NOT_FOUND");
     expect(errorType(await resolveIn(b, DID, { versionId: "123456789012345678901234567890" }))).toBe("NOT_FOUND");

@@ -114,7 +114,7 @@ describe("legacy record", () => {
 
   test("an unconfirmed deregistration is Suspended (deactivationPending) and the view has no controller key", async () => {
     const b = legacyRecord().tip(400);
-    const end = b.legacyDeregister(ID, { height: 390, vkeys: [LEGACY_OWNER] });
+    const end = b.legacyDeregister(ID, { height: 398, vkeys: [LEGACY_OWNER] });
     const result = await resolveIn(b, DID);
     expect(httpStatus(result)).toBe(200);
     expect(result.didDocument).toEqual({ "@context": "https://www.w3.org/ns/did/v1.1", id: DID });
@@ -175,16 +175,16 @@ describe("legacy key search", () => {
   test("a witness in a pending version's transaction does not count for the base", async () => {
     const b = legacyRecord().tip(400);
     b.legacyUpdate(ID, legacyDatum(LEGACY_OWNER_2), { height: 300, vkeys: [LEGACY_OWNER] });
-    b.legacyUpdate(ID, legacyDatum(LEGACY_OWNER_2, { name: utf8("renamed") }), { height: 390, vkeys: [LEGACY_OWNER_2] });
+    b.legacyUpdate(ID, legacyDatum(LEGACY_OWNER_2, { name: utf8("renamed") }), { height: 398, vkeys: [LEGACY_OWNER_2] });
     const result = await resolveIn(b, DID);
     expect(result.didDocumentMetadata).toMatchObject({ versionId: "1", vectorMetadataError: "controllerKeyNotFound" });
-    b.tip(420);
+    b.tip(401);
     expect((await resolveIn(b, DID)).didDocument?.verificationMethod).toEqual([method(DID, LEGACY_OWNER_2)]);
   });
 
   test("a pending owner change removes the controller key from the view", async () => {
     const b = legacyRecord().tip(400);
-    b.legacyUpdate(ID, legacyDatum(LEGACY_OWNER_2), { height: 390, vkeys: [LEGACY_OWNER] });
+    b.legacyUpdate(ID, legacyDatum(LEGACY_OWNER_2), { height: 398, vkeys: [LEGACY_OWNER] });
     const result = await resolveIn(b, DID);
     expect(result.didDocument).toEqual({ "@context": "https://www.w3.org/ns/did/v1.1", id: DID });
     expect(result.didDocumentMetadata.vectorMetadataError).toBeUndefined();
@@ -278,7 +278,7 @@ describe("adopted record", () => {
   });
 
   test("an unconfirmed adoption: the view is the legacy base alone; the adoption is pending", async () => {
-    const b = adopted(990);
+    const b = adopted(998);
     const result = await resolveIn(b, DID);
     const adoption = b.chain.txs.find((t) => t.mint.some((a) => a.policyId === IDENTITY.policyId))!;
     expect(result.didDocumentMetadata).toMatchObject({
@@ -294,9 +294,9 @@ describe("adopted record", () => {
   test("an unconfirmed adoption after pending legacy versions: those legacy versions reduce the view; the adoption waits", async () => {
     const b = new LedgerBuilder();
     b.legacyRegister(ID, legacyDatum(LEGACY_OWNER, { capabilities: [utf8("document-extraction"), utf8("ocr")] }), { height: 200, vkeys: [LEGACY_OWNER] });
-    const update = b.legacyUpdate(ID, legacyDatum(LEGACY_OWNER_2, { capabilities: [utf8("ocr")] }), { height: 980, vkeys: [LEGACY_OWNER] });
-    const adoption = b.adopt(ID, identityDatum({ createdAt: timeAt(990), capabilities: [utf8("document-extraction"), utf8("ocr")] }), {
-      height: 990,
+    const update = b.legacyUpdate(ID, legacyDatum(LEGACY_OWNER_2, { capabilities: [utf8("ocr")] }), { height: 998, vkeys: [LEGACY_OWNER] });
+    const adoption = b.adopt(ID, identityDatum({ createdAt: timeAt(999), capabilities: [utf8("document-extraction"), utf8("ocr")] }), {
+      height: 999,
       vkeys: [LEGACY_OWNER_2, CONTROLLER],
     });
     const result = await resolveIn(b, DID);
@@ -310,7 +310,7 @@ describe("adopted record", () => {
     // The pending owner change removes the controller key; the adoption's controller does not count yet.
     expect(result.didDocument).toEqual({ "@context": "https://www.w3.org/ns/did/v1.1", id: DID });
     expect(result.didDocumentMetadata.vectorMetadataError).toBeUndefined();
-    b.tip(1030);
+    b.tip(1002);
     const confirmed = await resolveIn(b, DID);
     expect(confirmed.didDocumentMetadata).toMatchObject({ versionId: "2", vectorStatus: { effective: "active" } });
     expect(confirmed.didDocument?.capabilityInvocation).toEqual([ref(CONTROLLER)]);

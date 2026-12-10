@@ -90,9 +90,9 @@ describe("native record", () => {
     expect(doc.assertionMethod).toBeUndefined();
   });
 
-  test("a mint with fewer than 30 confirmations does not resolve yet", async () => {
+  test("a mint with fewer than 3 confirmations does not resolve yet", async () => {
     const b = new LedgerBuilder();
-    b.register(ID, identityDatum(), { height: 971 });
+    b.register(ID, identityDatum(), { height: 998 });
     expect(errorType(await resolveIn(b, DID))).toBe("NOT_FOUND");
     b.tip(1001);
     expect((await resolveIn(b, DID)).didDocumentMetadata.versionId).toBe("0");
@@ -208,12 +208,12 @@ describe("effective status", () => {
     expect(result.didDocumentMetadata.vectorStatus).toEqual({ status: "retired", effective: "retired", at: formatTime(timeAt(300)), successor: didOf(successor) });
   });
 
-  test("an unconfirmed revocation is Suspended (deactivationPending) until it has 30 confirmations", async () => {
+  test("an unconfirmed revocation is Suspended (deactivationPending) until it has 3 confirmations", async () => {
     const b = new LedgerBuilder();
     const datum = identityDatum();
     b.register(ID, datum, { height: 100 });
-    const revoke = b.update(ID, tombstoneOf(datum, { type: "Revoked", by: { type: "ControllerSet" }, reason: 5, at: timeAt(990), invalidFrom: null, successor: null }), {
-      height: 990,
+    const revoke = b.update(ID, tombstoneOf(datum, { type: "Revoked", by: { type: "ControllerSet" }, reason: 5, at: timeAt(998), invalidFrom: null, successor: null }), {
+      height: 998,
     });
     const pending = await resolveIn(b, DID);
     expect(httpStatus(pending)).toBe(200);
@@ -229,7 +229,7 @@ describe("effective status", () => {
       verificationMethod: [method(DID, CONTROLLER)],
       capabilityInvocation: [ref(CONTROLLER)],
     });
-    b.tip(1020);
+    b.tip(1001);
     expect(httpStatus(await resolveIn(b, DID))).toBe(410);
   });
 

@@ -257,16 +257,16 @@ export function scenarios(): Scenario[] {
         parties: [party({ rights: 1 }), party({ role: "Guardian", signer: keySigner(GUARDIAN_KEY), rights: 4 })],
         capabilities: [utf8("ocr.extract.v1")],
       }),
-      { height: 985 },
+      { height: 998 },
     );
     b.update(
       id,
       identityDatum({
         keys: [{ keyType: "Ed25519", key: KEY_A, purposes: 1 | 2, pop: null }],
         parties: [party({ rights: 1 })],
-        status: { type: "Suspended", holds: [{ by: keySigner(PARTY_KEY), reason: 9, since: timeAt(990), until: timeAt(1300) }] },
+        status: { type: "Suspended", holds: [{ by: keySigner(PARTY_KEY), reason: 9, since: timeAt(999), until: timeAt(1300) }] },
       }),
-      { height: 990 },
+      { height: 999 },
     );
     list.push({
       name: "pending-versions",

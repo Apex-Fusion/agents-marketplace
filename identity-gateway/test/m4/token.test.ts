@@ -163,7 +163,7 @@ describe("POST /token", () => {
   test("an unregistered or unconfirmed agent gets no token", async () => {
     const b = ledger();
     const late = idOf("m4 late agent");
-    b.register(late, identityDatum({ keys: agentKeys(late) }), { height: 990 });
+    b.register(late, identityDatum({ keys: agentKeys(late) }), { height: 998 });
     const h = await startGateway(b);
     for (const id of [idOf("m4 nobody"), late]) {
       const res = await requestToken(h, await agentJwt(AUTH, id, { now: h.now }), DPOP);

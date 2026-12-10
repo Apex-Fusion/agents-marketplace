@@ -111,7 +111,7 @@ describe("POST /introspect", () => {
     suspend(b, 1001, timeAt(1005));
     b.tip(1001);
     expect(await bodyOf(await introspect(h, token))).toEqual({ active: false });
-    // 30 confirmations later the hold has ended and the agent is Active again.
+    // After the hold ends, the agent is Active again.
     b.tip(1040);
     h.now += 60_000;
     const lookup = await h.resolver.currentRecord(AGENT);

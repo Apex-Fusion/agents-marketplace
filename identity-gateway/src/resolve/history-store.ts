@@ -9,7 +9,7 @@
 //   transactions. A record whose tokens no output holds is always read again.
 // - Kept inputs serve a pass when they were read after the pass read its tip, or when the holders
 //   that the pass read are the holders that were read before them.
-// - Kept inputs that the holders vouch for serve only when their newest transaction has 30
+// - Kept inputs that the holders vouch for serve only when their newest transaction has 3
 //   confirmations at the pass's tip (Part 1 Section 2): no rollback of a younger block can leave
 //   them stale.
 // - A read stays in the store only when the history of each registry has the transaction of each

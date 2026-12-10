@@ -2,7 +2,7 @@
 // in list n = floor(i / 131,072) at position p = i mod 131,072. The index comes from the resolver
 // core's `listRecords()`, and the status from the effective status of the view without options
 // (`currentStatus`, which needs no legacy key search):
-// - Revoked or Retired: revocation (Part 1 gives that status only after 30 confirmations, and the
+// - Revoked or Retired: revocation (Part 1 gives that status only after 3 confirmations, and the
 //   bit is never cleared);
 // - Suspended, also `deactivationPending`: suspension;
 // - Active: neither.
@@ -23,10 +23,10 @@
 //   Reclaim and SetSuccessor on an ended record. The history of a legacy record ends with the burn
 //   of its token. So a step does not read a final record.
 //   The status comes from `currentStatus`, as in a build. So the lists apply the rules of the
-//   resolver itself. The end of a record and the lift of a hold wait for 30 confirmations. The end
+//   resolver itself. The end of a record and the lift of a hold wait for 3 confirmations. The end
 //   of a hold depends on the block time of the tip. A subagent takes the status of its parent.
 //   A pass keeps its ledger reads. So a step asks Koios again about a record only in three cases:
-//   its tokens moved, its newest transaction has fewer than 30 confirmations, or no output holds its
+//   its tokens moved, its newest transaction has fewer than 3 confirmations, or no output holds its
 //   tokens.
 //   At most one step runs at a time. A step that fails leaves the lists as they are.
 // - A full build. It is one pass over every record (one tip, kept ledger reads). It makes the first
@@ -408,7 +408,7 @@ export class StatusLists {
     if (cache === null || now - cache.builtAt >= this.ctx.settings.statusListRefreshMs) cache = await this.buildIndex();
     const known = cache.indices.get(vectorId);
     if (known !== undefined) return known;
-    // A mint that reached 30 confirmations after the last build: build again, at most every 10 s.
+    // A mint that reached 3 confirmations after the last build: build again, at most every 10 s.
     if (now - cache.builtAt >= MIN_INDEX_REBUILD_MS) cache = await this.buildIndex();
     return cache.indices.get(vectorId) ?? null;
   }

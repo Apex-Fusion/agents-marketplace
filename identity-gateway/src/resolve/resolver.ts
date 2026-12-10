@@ -130,7 +130,7 @@ export class VectorResolver {
   private readonly provenance: ProvenanceSource | null;
   private networkChecked: Promise<void> | null = null;
   private histories: { tipHash: string; entries: Map<string, Promise<HistoryLookup>> } = { tipHash: "", entries: new Map() };
-  /** First mints with 30 confirmations, kept between `listRecords` calls. */
+  /** First mints with 3 confirmations, kept between `listRecords` calls. */
   private readonly firstMints: FirstMintCache = new Map();
   /** Ledger reads that passes share. */
   private readonly store = new HistoryStore();

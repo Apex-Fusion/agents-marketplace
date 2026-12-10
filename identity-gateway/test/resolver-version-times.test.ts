@@ -69,11 +69,11 @@ describe("the current version", () => {
 });
 
 describe("a next version that is not confirmed yet", () => {
-  test("gives no nextVersionId and no nextUpdate until it has 30 confirmations", async () => {
+  test("gives no nextVersionId and no nextUpdate until it has 3 confirmations", async () => {
     const b = new LedgerBuilder();
     b.register(ID, named("zero"), { height: 100 });
-    const update = b.update(ID, named("one"), { height: 990 });
-    const requests: Array<Record<string, string> | undefined> = [{ versionId: "0" }, { versionTime: stamp(985) }, { versionTime: stamp(990, 1) }, undefined];
+    const update = b.update(ID, named("one"), { height: 998 });
+    const requests: Array<Record<string, string> | undefined> = [{ versionId: "0" }, { versionTime: stamp(997) }, { versionTime: stamp(998, 1) }, undefined];
     for (const options of requests) {
       const metadata = (await resolveIn(b, DID, options)).didDocumentMetadata;
       expect(metadata.versionId).toBe("0");
@@ -82,20 +82,20 @@ describe("a next version that is not confirmed yet", () => {
     }
     expect((await resolveIn(b, DID)).didDocumentMetadata.vectorPending).toEqual([update.txHash]);
 
-    b.tip(1020);
-    expect((await resolveIn(b, DID, { versionId: "0" })).didDocumentMetadata).toMatchObject({ nextVersionId: "1", nextUpdate: stamp(990) });
-    expect((await resolveIn(b, DID, { versionTime: stamp(985) })).didDocumentMetadata).toMatchObject({ versionId: "0", nextUpdate: stamp(990) });
-    expect((await resolveIn(b, DID)).didDocumentMetadata).toMatchObject({ versionId: "1", updated: stamp(990) });
+    b.tip(1001);
+    expect((await resolveIn(b, DID, { versionId: "0" })).didDocumentMetadata).toMatchObject({ nextVersionId: "1", nextUpdate: stamp(998) });
+    expect((await resolveIn(b, DID, { versionTime: stamp(997) })).didDocumentMetadata).toMatchObject({ versionId: "0", nextUpdate: stamp(998) });
+    expect((await resolveIn(b, DID)).didDocumentMetadata).toMatchObject({ versionId: "1", updated: stamp(998) });
   });
 
-  test("29 confirmations give no nextUpdate; 30 give it", async () => {
+  test("2 confirmations give no nextUpdate; 3 give it", async () => {
     const b = new LedgerBuilder();
     b.register(ID, named("zero"), { height: 100 });
-    b.update(ID, named("one"), { height: 990 });
-    b.tip(1019);
+    b.update(ID, named("one"), { height: 998 });
+    b.tip(1000);
     expect((await resolveIn(b, DID, { versionId: "0" })).didDocumentMetadata.nextUpdate).toBeUndefined();
-    b.tip(1020);
-    expect((await resolveIn(b, DID, { versionId: "0" })).didDocumentMetadata.nextUpdate).toBe(stamp(990));
+    b.tip(1001);
+    expect((await resolveIn(b, DID, { versionId: "0" })).didDocumentMetadata.nextUpdate).toBe(stamp(998));
   });
 });
 

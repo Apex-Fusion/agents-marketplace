@@ -2,7 +2,7 @@
 // changed bit does not wait for a build of every record. The tests use a fake ledger, the clock of the
 // service and fake interval timers: one tick of the timer is REFRESH_TICK_MS of fake time, and the
 // chain gets one block in each tick (the blocks of the test ledger are 10 s apart). The rules of the
-// resolver (30 confirmations, holds, the status of a parent) give the expected bits, and each test
+// resolver (3 confirmations, holds, the status of a parent) give the expected bits, and each test
 // that follows a change checks that the lists and the resolver agree.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -186,7 +186,7 @@ function gateOn(chain: FakeChain, assetName: string): { shut(): void; open(): vo
   };
 }
 
-/** The mint of a record leaves the chain (a rollback of more than 30 blocks). */
+/** The mint of a record leaves the chain (a rollback of more than 3 blocks). */
 function removeMint(b: LedgerBuilder, assetName: string): void {
   const mint = b.chain.txs.find((tx) => tx.mint.some((m) => m.assetName === assetName));
   if (mint === undefined) throw new Error("the mint is in the ledger");
@@ -220,8 +220,8 @@ function holdFirstRead(chain: FakeChain): { reached: Promise<void>; release(): v
 }
 
 /**
- * The ticks of a walk over the 30 confirmations that check the lists: at 0 and 1 confirmations, and at 28 or more. The value changes at 30
- * (CONFIRMATION_DEPTH). At the ticks between, the value is the one of the tick before, so the walk runs them with no decode.
+ * The ticks of a walk over the 3 confirmations that check the lists: at 0 and 1 confirmations, and at CONFIRMATION_DEPTH - 2 or more. The value changes at 3
+ * (CONFIRMATION_DEPTH). At any ticks between, the value is the one of the tick before, so the walk runs them with no decode.
  */
 const isCheckedTick = (confirmations: number): boolean => confirmations <= 1 || confirmations >= CONFIRMATION_DEPTH - 2;
 
@@ -265,7 +265,7 @@ describe("a follow step", () => {
     expect(rig.callsSince(mark)).toEqual({ tip: 1, policyAssets: 2, assetHolders: 1, assetTxHashes: 2, transactions: 1 });
     expect(new Set(rig.records.slice(reads))).toEqual(new Set([B]));
 
-    // A transaction with fewer than 30 confirmations is read again at each tick; after that, no record is read.
+    // A transaction with fewer than 3 confirmations is read again at each tick; after that, no record is read.
     await rig.tick(CONFIRMATION_DEPTH);
     expect(rig.tip - height).toBe(CONFIRMATION_DEPTH);
     expect(new Set(rig.records.slice(reads))).toEqual(new Set([B]));
@@ -276,7 +276,7 @@ describe("a follow step", () => {
     expect(rig.callsSince(mark)).toEqual({ tip: 5, policyAssets: 10, assetHolders: 5 });
   });
 
-  test("a revoked record shows as a suspension until its block has 30 confirmations, then as a revocation", async () => {
+  test("a revoked record shows as a suspension until its block has 3 confirmations, then as a revocation", async () => {
     const [A, B] = ["a", "b"].map(id) as [string, string];
     const b = roots(A, B);
     const rig = await new Rig(b).start();
@@ -300,7 +300,7 @@ describe("a follow step", () => {
     expect(rig.starts()).toEqual(["start"]);
   });
 
-  test("the lift of a hold shows after 30 confirmations, not before", async () => {
+  test("the lift of a hold shows after 3 confirmations, not before", async () => {
     const [A, B] = ["a", "b"].map(id) as [string, string];
     const b = new LedgerBuilder();
     b.register(A, identityDatum({ status: hold(timeAt(100_000)) }), { height: 100 });
@@ -385,7 +385,7 @@ describe("a subagent follows its parent", () => {
     await agree(rig, [P, C, G, X]);
   });
 
-  test("the end of the parent shows its subagents as suspended until the 30th confirmation, then as revoked", async () => {
+  test("the end of the parent shows its subagents as suspended until the 3rd confirmation, then as revoked", async () => {
     const { b, P, C, G, X } = family();
     const rig = await new Rig(b).start();
     const [ip, ic, ig, ix] = (await indicesOf(rig, [P, C, G, X])) as [number, number, number, number];
@@ -401,7 +401,7 @@ describe("a subagent follows its parent", () => {
     }
   });
 
-  test("a new subagent epoch of the parent ends its subagents after 30 confirmations, and the parent stays valid", async () => {
+  test("a new subagent epoch of the parent ends its subagents after 3 confirmations, and the parent stays valid", async () => {
     const { b, P, C, G, X } = family();
     const rig = await new Rig(b).start();
     const [ip, ic, ig, ix] = (await indicesOf(rig, [P, C, G, X])) as [number, number, number, number];
@@ -419,7 +419,7 @@ describe("a subagent follows its parent", () => {
 });
 
 describe("new records and final records", () => {
-  test("a record gets its index at 30 confirmations and is read then, also when it is suspended from its first block", async () => {
+  test("a record gets its index at 3 confirmations and is read then, also when it is suspended from its first block", async () => {
     const [A, N, M] = ["a", "n", "m"].map(id) as [string, string, string];
     const b = roots(A);
     const rig = await new Rig(b).start();
@@ -431,9 +431,9 @@ describe("new records and final records", () => {
       await rig.tick();
       expect(await rig.lists.indexOf(N), `tip ${rig.tip}`).toBeNull();
     }
-    // The mint of N is in block 1001: at tip 1031 it has 30 confirmations.
+    // The mint of N is in block 1001: at tip 1004 it has 3 confirmations.
     await rig.tick();
-    expect(rig.tip).toBe(1031);
+    expect(rig.tip).toBe(1001 + CONFIRMATION_DEPTH);
     const mark = rig.mark();
     const [inN] = await indicesOf(rig, [N]);
     // The step made the index: the lookup of a reader reads nothing.
@@ -783,7 +783,7 @@ describe("a build and the follow steps", () => {
     await agree(rig, [A, B]);
   });
 
-  test("a record with a final status that comes back (a rollback of more than 30 blocks) is repaired by the next full build", async () => {
+  test("a record with a final status that comes back (a rollback of more than 3 blocks) is repaired by the next full build", async () => {
     const [A, R] = ["a", "r"].map(id) as [string, string];
     const b = roots(A);
     b.register(R, identityDatum(), { height: 130 });
@@ -812,7 +812,7 @@ describe("a build and the follow steps", () => {
     const b = roots(A, B, C);
     const rig = await new Rig(b).start();
     const ids = [A, B, C];
-    // The mint of one record leaves the chain (a rollback of more than 30 blocks).
+    // The mint of one record leaves the chain (a rollback of more than 3 blocks).
     removeMint(b, ids[position]!);
 
     // The first step after that finds the mismatch. The build starts at once: 10 s after the last build, with no wait for a refresh interval.

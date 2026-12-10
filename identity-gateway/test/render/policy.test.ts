@@ -59,13 +59,13 @@ function compute(formula: string, terms: Readonly<Record<string, Term>>): number
 const OLD = {
   accessLogRetention: "7 days",
   confirmationRule:
-    "Everything that the gateway issues uses the view without resolution options. A change that reduces what a record allows takes effect at once. Other changes take effect when their transaction has 30 confirmations. A revocation or retirement shows as Suspended (deactivationPending) until it has 30 confirmations.",
+    "Everything that the gateway issues uses the view without resolution options. A change that reduces what a record allows takes effect at once. Other changes take effect when their transaction has 3 confirmations. A revocation or retirement shows as Suspended (deactivationPending) until it has 3 confirmations.",
   fetchRules:
     "The gateway detects protocols and verifies domains in background jobs. It never fetches during a request. It fetches only https URLs whose host resolves to public unicast addresses. It checks the addresses for each connection and each redirect. It does not follow a redirect to another host. Each fetch is limited to 1048576 bytes (1 MiB) and 10 seconds. It makes at most one fetch to a host each 60 seconds. It checks each Active agent again every day and after each change of its record.",
   listingRule:
     "The catalogs (/.well-known/ai-catalog.json and /.well-known/ard.json) and the MCP subregistry (/v0/servers) list an agent only when all of these conditions are true. The agent is independent: it is not a subagent. Its effective status without resolution options is Active. Its endpoint is reachable: the last protocol detection of the current endpoint succeeded. The catalogs show an A2A agent through its agent card and an MCP agent through its server card.",
   requestLog: "The gateway writes no request log. It logs errors without the requested DID.",
-  limits: { confirmations: 30, fetchIntervalPerHostSeconds: 60, fetchMaxBytes: 1_048_576, fetchTimeoutSeconds: 10, maxRedirects: 5, recheckSeconds: 86_400 },
+  limits: { confirmations: 3, fetchIntervalPerHostSeconds: 60, fetchMaxBytes: 1_048_576, fetchTimeoutSeconds: 10, maxRedirects: 5, recheckSeconds: 86_400 },
 };
 
 /** The rule that repeats a check after a check that found no protocol (the catalog fix) is stated in `fetchRules` and in `limits`. */
@@ -168,15 +168,15 @@ const EXPECTED: Record<Path, Record<Surface, [Effect, number | null]>> = {
   module1Hold: HOLD,
   holdLift: {
     contracts: ["applies", 0],
-    resolver: ["applies", 240],
-    statusLists: ["applies", 256],
-    introspection: ["partial", 240],
+    resolver: ["applies", 24],
+    statusLists: ["applies", 40],
+    introspection: ["partial", 24],
     accessTokenLocal: ["none", null],
-    credential: ["applies", 256],
-    x509Svid: ["applies", 240],
-    jwtSvid: ["partial", 240],
+    credential: ["applies", 40],
+    x509Svid: ["applies", 24],
+    jwtSvid: ["partial", 24],
     catalogs: ["applies", null],
-    marketplaceListing: ["applies", 305],
+    marketplaceListing: ["applies", 89],
   },
   revoke: ENDING,
   retire: ENDING,
@@ -221,24 +221,24 @@ describe("revocationBounds: the numbers with the default settings", () => {
     expect(text("controllerSuspend", "statusLists")).toContain("within 16 s (computed");
     expect(text("controllerSuspend", "statusLists")).toContain("When no full build runs, it is 11 s (computed).");
     expect(text("controllerSuspend", "statusLists")).toContain("Typically 6 s (computed).");
-    expect(text("holdLift", "statusLists")).toContain("the bound is 256 s (computed)");
-    expect(text("holdLift", "statusLists")).toContain("Typically 122 s (computed)");
+    expect(text("holdLift", "statusLists")).toContain("the bound is 40 s (computed)");
+    expect(text("holdLift", "statusLists")).toContain("Typically 18 s (computed)");
     expect(text("holdLift", "statusLists")).toContain("clears at most 24 s after its end time (computed)");
-    expect(text("holdLift", "resolver")).toContain("waits for 30 confirmations: typically 116 s, at most 240 s (both computed from the block interval)");
-    expect(text("revoke", "resolver")).toContain("After 30 confirmations it shows Revoked, answers HTTP 410 and gives no DID document.");
-    expect(text("revoke", "resolver")).toContain("typically 116 s and at most 240 s (both computed");
+    expect(text("holdLift", "resolver")).toContain("waits for 3 confirmations: typically 12 s, at most 24 s (both computed from the block interval)");
+    expect(text("revoke", "resolver")).toContain("After 3 confirmations it shows Revoked, answers HTTP 410 and gives no DID document.");
+    expect(text("revoke", "resolver")).toContain("typically 12 s and at most 24 s (both computed");
     expect(text("retire", "resolver")).toContain("it shows Retired");
     expect(text("revoke", "statusLists")).toContain("The suspension bit is set within 16 s, as for a hold (computed).");
-    expect(text("revoke", "statusLists")).toContain("at most 256 s and typically 122 s (both computed)");
+    expect(text("revoke", "statusLists")).toContain("at most 40 s and typically 18 s (both computed)");
     expect(text("controllerSuspend", "accessTokenLocal")).toContain("at most 300 s (5 minutes) after the issue");
     expect(text("controllerSuspend", "credential")).toContain("at most 86400 s (24 hours) after the issue");
     expect(text("controllerSuspend", "x509Svid")).toContain("at most 3540 s (59 minutes) after the issue");
     expect(text("controllerSuspend", "jwtSvid")).toContain("at most 300 s (5 minutes) after the issue");
     expect(text("controllerSuspend", "catalogs")).toContain("The bound is 2 * scanSeconds + 600 s (computed).");
-    expect(text("holdLift", "catalogs")).toContain("The bound is 240 s for the confirmations plus 2 * scanSeconds + 600 s (computed).");
+    expect(text("holdLift", "catalogs")).toContain("The bound is 24 s for the confirmations plus 2 * scanSeconds + 600 s (computed).");
     expect(text("controllerSuspend", "catalogs")).toContain("did.json and jwks.json read the live view and answer 404 at once");
     expect(text("revoke", "catalogs")).toContain("refuse the agent at once: HTTP 404, then HTTP 410 after the confirmations");
-    expect(text("holdLift", "catalogs")).toContain("The agent shows again at the end of the first scan that starts after the lift has 30 confirmations.");
+    expect(text("holdLift", "catalogs")).toContain("The agent shows again at the end of the first scan that starts after the lift has 3 confirmations.");
     expect(text("holdLift", "catalogs")).toContain("follow the resolver");
     expect(text("controllerSuspend", "marketplaceListing")).toContain("The indexer asks the gateway again after 20 s, then every 60 s.");
     expect(text("holdLift", "marketplaceListing")).toContain("follows within 65 s");
@@ -280,9 +280,9 @@ describe("revocationBounds: the numbers follow the settings", () => {
     expect(cellOf(slow, "controllerSuspend", "statusLists").bound).toContain("it is 31 s (computed)");
     expect(cellOf(slow, "controllerSuspend", "statusLists").bound).toContain("Typically 16 s (computed).");
     expect(cellOf(slow, "revoke", "statusLists")).toMatchObject({ seconds: 36 });
-    expect(cellOf(slow, "holdLift", "statusLists")).toMatchObject({ seconds: 276 });
-    expect(cellOf(slow, "holdLift", "credential")).toMatchObject({ seconds: 276 });
-    expect(cellOf(slow, "holdLift", "credential").bound).toContain("within 276 s (computed");
+    expect(cellOf(slow, "holdLift", "statusLists")).toMatchObject({ seconds: 60 });
+    expect(cellOf(slow, "holdLift", "credential")).toMatchObject({ seconds: 60 });
+    expect(cellOf(slow, "holdLift", "credential").bound).toContain("within 60 s (computed");
     for (const { path, surface, cell } of allCells(base)) {
       if (uses(cell, "followSeconds")) continue;
       expect(cellOf(slow, path, surface), `${path}/${surface}`).toEqual(cell);
@@ -304,12 +304,12 @@ describe("revocationBounds: the numbers follow the settings", () => {
       const cell = cellOf(off, path, "statusLists");
       expect(cell, path).toMatchObject({ effect: "applies", seconds: 1558, formula: "2 * buildSeconds + buildIntervalSeconds + timerTickSeconds" });
       expect(cell.bound).toContain("The bound for the suspension bit is 1558 s (computed: 2 * buildSeconds + 610 s).");
-      expect(cell.bound).toContain("The revocation bit needs 240 s more for the confirmations: 1798 s in all (computed).");
+      expect(cell.bound).toContain("The revocation bit needs 24 s more for the confirmations: 1582 s in all (computed).");
     }
-    expect(cellOf(off, "holdLift", "statusLists")).toMatchObject({ seconds: 1798, formula: "confirmations * blockSecondsP90 + 2 * buildSeconds + buildIntervalSeconds + timerTickSeconds" });
-    expect(cellOf(off, "holdLift", "statusLists").bound).toContain("The bound is 1798 s (computed: 240 s for the confirmations plus 2 * buildSeconds + 610 s).");
-    expect(cellOf(off, "holdLift", "credential").seconds).toBe(1798);
-    expect(cellOf(off, "holdLift", "credential").bound).toContain("clears within 1798 s (computed; the bound of statusLists)");
+    expect(cellOf(off, "holdLift", "statusLists")).toMatchObject({ seconds: 1582, formula: "confirmations * blockSecondsP90 + 2 * buildSeconds + buildIntervalSeconds + timerTickSeconds" });
+    expect(cellOf(off, "holdLift", "statusLists").bound).toContain("The bound is 1582 s (computed: 24 s for the confirmations plus 2 * buildSeconds + 610 s).");
+    expect(cellOf(off, "holdLift", "credential").seconds).toBe(1582);
+    expect(cellOf(off, "holdLift", "credential").bound).toContain("clears within 1582 s (computed; the bound of statusLists)");
     // The resolver does not depend on the lists.
     expect(cellOf(off, "holdLift", "resolver")).toEqual(cellOf(base, "holdLift", "resolver"));
     expect(cellOf(off, "controllerSuspend", "introspection")).toEqual(cellOf(base, "controllerSuspend", "introspection"));
@@ -391,7 +391,7 @@ describe("revocationBounds: the repair of the lists when the records no longer f
     expect(bounds.assumptions).toHaveLength(5);
     expect(entry(bounds)).toBe(
       "If the records no longer fit the lists, the lists stay valid but frozen until a repair build ends. " +
-        "A rollback deeper than 30 blocks, or a bad answer of the ledger source, can cause this. " +
+        "A rollback deeper than 3 blocks, or a bad answer of the ledger source, can cause this. " +
         "The freeze lasts at most followSeconds + stepSeconds + buildSeconds = 485 s (computed) when no full build runs. " +
         "It lasts at most 2 * buildSeconds + followSeconds + stepSecondsDuringBuild = 964 s (computed) when a full build already runs. " +
         "Each failed build adds at most buildSeconds + refreshSeconds = 534 s (computed): its run time and one refresh interval. " +
