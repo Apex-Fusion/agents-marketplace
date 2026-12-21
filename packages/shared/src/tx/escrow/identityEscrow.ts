@@ -62,10 +62,10 @@ function blueprintFor(escrow: IdentityEscrowAt, given: IdentityBlueprint | undef
 
 /** Tip time and slot clock of the backend: live = wall clock on the Vector slots, mock = slot × 1000. */
 async function chainTime(chain: ChainProvider): Promise<{ tipMs: number; clock: SlotConfig }> {
-  const tipSlot = await chain.tip();
+  // The live backend takes its time from the clock, so it does not ask the node for the tip.
   return detectCborBackend(chain) === "live"
     ? { tipMs: Date.now(), clock: vectorSlotClock() }
-    : { tipMs: mockSlotToWallclockMs(tipSlot), clock: MOCK_SLOT_CLOCK };
+    : { tipMs: mockSlotToWallclockMs(await chain.tip()), clock: MOCK_SLOT_CLOCK };
 }
 
 function escrowScript(blueprint: IdentityBlueprint): SpendPlan["script"] {
