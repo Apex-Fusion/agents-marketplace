@@ -56,6 +56,11 @@
  * it with Release after the acceptance window. For an invalidated session the
  * sweeper first asks the supplier for the end result, which carries the
  * receipt.
+ *
+ * OCR requests: a request holds the wallet lock only for its Post and its
+ * Accept, so this sweep can run between the two. It leaves the escrow of a
+ * request that still runs to that request (ocr/inFlight.ts). A request that
+ * ended without its Accept leaves the escrow to the sweeps that follow.
  */
 
 import { randomUUID } from "crypto";
@@ -77,6 +82,7 @@ import { recoverOneShotJobs } from "./oneShotJobs.js";
 import { acceptRefusal, RECEIPT_RETENTION_MS } from "./onchain/receipts.js";
 import { TxConstructionError } from "@marketplace/shared/tx";
 import { isUnreadable, noteUnreadable } from "./onchain/unreadable.js";
+import { ocrRunningSince } from "./ocr/inFlight.js";
 
 // Don't touch escrows newer than this — an in-flight request is settling them.
 const MIN_AGE_MS = 90_000;
@@ -229,6 +235,11 @@ export async function runSweepOnce(
       if (protection.protectedRefs.has(row.utxo_ref)) continue;
       const ageMs = now - (row.posted_at ?? 0);
       if (ageMs < MIN_AGE_MS) continue;
+      // An OCR request that runs now settles its own escrow, and it holds the wallet lock only for its transactions
+      // (ocr/inFlight.ts). Its escrow was posted after it started, so every escrow of the wallet from that time on is left to
+      // it. A row without posted_at is left too. Read for each row: the request can start while this sweep runs.
+      const ocrSince = ocrRunningSince(deps, keyRow.wallet_pkh);
+      if (ocrSince !== undefined && !(row.posted_at < ocrSince)) continue;
       const chatSession = sessionByPostedAt.get(row.posted_at);
 
       try {

@@ -484,6 +484,11 @@ The answer of a one-shot job does not wait for the wallet maintenance that follo
 That maintenance takes the lock in its turn, and the wallet health tick runs it again.
 A caller timeout does not release a transaction that is still running.
 
+`POST /v1/ocr/extract` runs the OCR requests of one key one after the other, in the order they came.
+A request holds the wallet lock two times: for its balance check, its busy check and its escrow post, and for its Accept.
+The supplier's work on the page runs outside that lock, so the chat requests and the withdrawals of the key do not wait for it.
+The sweeper leaves the escrow of an OCR request that still runs to that request.
+
 | Setting | Default | Meaning |
 |---|---:|---|
 | `ONE_SHOT_CONCURRENCY` | `4` | Maximum active paid one-shot jobs per key |

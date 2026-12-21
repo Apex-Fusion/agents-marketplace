@@ -1205,6 +1205,8 @@ export class Marketplace extends EventEmitterBase {
     try {
       await this.chain.awaitTx(escrowResult.expectedTxHash, ESCROW_CONFIRM_TIMEOUT_MS);
     } catch { /* mock providers / tests */ }
+    // The wallet part ends here: the steps below read the chain and call the supplier, and send no transaction.
+    opts.onEscrowPosted?.();
 
     // ── 3. Re-fetch escrow datum to capture posted_at / deliver_by ────
     try {
