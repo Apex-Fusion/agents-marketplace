@@ -480,6 +480,8 @@ Cached availability alone does not grant a reservation.
 The wallet lock covers each transaction through confirmation.
 Inference and receipt verification run outside that lock.
 Withdrawals, settlement, recovery, and wallet maintenance use the same lock.
+The answer of a one-shot job does not wait for the wallet maintenance that follows its settlement.
+That maintenance takes the lock in its turn, and the wallet health tick runs it again.
 A caller timeout does not release a transaction that is still running.
 
 | Setting | Default | Meaning |

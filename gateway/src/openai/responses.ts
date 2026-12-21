@@ -379,7 +379,10 @@ async function runOneShot(
     id: responseId, keyId: keyRow.id, model: parsed.model, supplierPkh: used.supplierPkh,
     escrowRef: originalRef, costLovelace: used.priceLovelace, usage, status: "completed",
   });
-  await ctx.mutex.run(() => ensureWalletHealthy(ctx.chain, ctx.walletKey), "response-wallet-health", 0)
+  // The request is settled: it does not wait for the wallet re-shape. The re-shape takes the wallet lock in its turn, behind the
+  // transactions of the other jobs of this key, and a wait here would hold the answer, the supplier reservation and the job slot
+  // for that time. It is best-effort, and the wallet health ticker runs it again.
+  void ctx.mutex.run(() => ensureWalletHealthy(ctx.chain, ctx.walletKey), "response-wallet-health", 0)
     .catch((error) => console.error("[gateway] wallet-health after response:", error instanceof Error ? error.message : error));
   if (onStreamEvent) {
     for (const event of responseEvents(response).slice(2)) onStreamEvent(event);
