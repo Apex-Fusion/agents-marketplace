@@ -29,11 +29,18 @@ import type { SupplierConfig } from "./config.js";
  * @param fetchFn  Optional fetch override; defaults to globalThis.fetch.
  *                 Injected by tests to avoid real network calls.
  */
+/**
+ * Wait between two checks for a submitted transaction (Claim, Submit, wallet re-shape). Blocks come about every 4 s. The buyer
+ * uses the same value (buyer/src/chain.ts). The default of the provider is 2 s: with it a confirmation is seen up to 2 s late,
+ * and for that time the supplier keeps its wallet lock and its job slot.
+ */
+const CONFIRM_POLL_MS = 500;
+
 export function buildChainProvider(
   config: SupplierConfig,
   fetchFn?: typeof globalThis.fetch,
 ): ChainProvider {
-  const opts = { ogmiosUrl: config.ogmiosUrl, fetch: fetchFn };
+  const opts = { ogmiosUrl: config.ogmiosUrl, fetch: fetchFn, pollIntervalMs: CONFIRM_POLL_MS };
   if (config.liveChain) {
     // eslint-disable-next-line no-console
     console.log("chain: LiveOgmiosProvider selected (LIVE_CHAIN=1)");
