@@ -10,7 +10,7 @@ import type { GatewayDeps } from "../deps.js";
 import type { ApiKeyRow, SessionRow, StoredResponseRow } from "../db/store.js";
 import type { KeyContext } from "../sdk/registry.js";
 import { getSessionLock, dropSessionState } from "./transcripts.js";
-import { CAPABILITY, SessionGoneError, openSessionCore, streamSupplierTurn } from "./sessions.js";
+import { CAPABILITY, SessionGoneError, openSessionCore, selectSessionCandidates, streamSupplierTurn } from "./sessions.js";
 import type { ParsedResponseRequest } from "./validate.js";
 import { publicResponse, publicStreamEvent } from "./shapes.js";
 import { completeStoredResponse } from "./responseStore.js";
@@ -124,12 +124,17 @@ async function openSessionWithEviction(
   const evicted = new Set<string>();
   for (let attempt = 0; ; attempt++) {
     try {
-      return await ctx.mutex.run(() => openSessionCore(deps, keyRow, ctx, parsed.model, {
+      // A full wallet queue refuses the request before any lookup, as run() did when the lookup was inside the lock.
+      ctx.mutex.assertNotFull();
+      // The lookup reads the indexer and the suppliers, not the wallet: it runs before the wallet lock.
+      const candidates = await selectSessionCandidates(deps, parsed.model, {
         ignoreStatusFor: freedPkhs.size > 0 ? freedPkhs : undefined,
-        onPreflightOk: onCommit,
         supplierPkh: parsed.supplierPkh,
-        managedDemo: true,
         responseRequest: request,
+      });
+      return await ctx.mutex.run(() => openSessionCore(deps, keyRow, ctx, parsed.model, candidates, {
+        onPreflightOk: onCommit,
+        managedDemo: true,
       }));
     } catch (error) {
       const unavailable = error instanceof GatewayError &&

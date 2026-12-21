@@ -74,6 +74,16 @@ export class Mutex {
 
   constructor(private readonly opts: MutexOptions = {}) {}
 
+  /**
+   * Throws the error of a full queue, as run() rejects with it. For a caller that does work before its run() which only that
+   * run() needs: it asks first, so a full queue still refuses the request before that work.
+   */
+  assertNotFull(label = "op"): void {
+    if (this.depth >= (this.opts.maxQueue ?? DEFAULT_MUTEX_MAX_QUEUE)) {
+      throw new MutexQueueFullError(label, this.depth);
+    }
+  }
+
   run<T>(fn: () => Promise<T>, label = "op", timeoutMs = this.opts.timeoutMs ?? DEFAULT_MUTEX_TIMEOUT_MS): Promise<T> {
     const maxQueue = this.opts.maxQueue ?? DEFAULT_MUTEX_MAX_QUEUE;
 

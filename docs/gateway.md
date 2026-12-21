@@ -556,6 +556,9 @@ Responses can reuse an active managed session with `previous_response_id`.
 Chat Completions sends full message history and opens a new managed session
 for that request. It does not use heuristic prefix matching.
 
+To open a session, the gateway first selects the suppliers and reads their capability, and then takes the wallet lock for the balance check and the escrow.
+A slow indexer or a slow supplier does not hold the wallet of the key.
+
 Settlement follows `CHAT_SETTLE_MODE`. Full mode uses Claim and Submit, with
 gateway settlement and recovery handling the Submitted escrow. Ticket mode
 uses the Open escrow as an entry ticket and later reclaims it. Ticket usage

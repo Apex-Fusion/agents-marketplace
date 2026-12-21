@@ -20,7 +20,7 @@ import { SupplierError, type StartChatResult } from "@marketplace/buyer/sdk";
 import type { GatewayDeps } from "../deps.js";
 import type { ApiKeyRow, SessionRow } from "../db/store.js";
 import type { KeyContext } from "../sdk/registry.js";
-import { selectCandidates } from "../routing/selectSupplier.js";
+import { selectCandidates, type SupplierCandidate } from "../routing/selectSupplier.js";
 import { newAdvertsOnly } from "../routing/escrowSwitch.js";
 import { preflight } from "../onchain/preflight.js";
 import { seal } from "../crypto/seal.js";
@@ -91,19 +91,20 @@ async function readResponsesCapability(
 }
 
 
-export async function openSessionCore(
+/**
+ * The suppliers that can open a session for `model`, in the order to try them. With `responseRequest`, only the suppliers
+ * whose adapter accepts the request. It reads the indexer and the suppliers and no wallet, so the caller runs it before it
+ * takes the wallet lock: a slow indexer or a slow supplier then does not hold the wallet of the key.
+ */
+export async function selectSessionCandidates(
   deps: GatewayDeps,
-  keyRow: ApiKeyRow,
-  ctx: KeyContext,
   model: string,
   opts?: {
     ignoreStatusFor?: ReadonlySet<string>;
-    onPreflightOk?: () => void;
     supplierPkh?: string;
-    managedDemo?: boolean;
     responseRequest?: ResponseRequest;
   },
-): Promise<SessionRow> {
+): Promise<SupplierCandidate[]> {
   const candidates = await selectCandidates({
     indexerUrl: deps.config.indexerUrl,
     model,
@@ -148,6 +149,21 @@ export async function openSessionCore(
     }
     sessionCandidates = compatibleCandidates;
   }
+  return sessionCandidates;
+}
+
+/** Opens a session at the first of `sessionCandidates` (selectSessionCandidates) that takes it. The caller holds the wallet lock. */
+export async function openSessionCore(
+  deps: GatewayDeps,
+  keyRow: ApiKeyRow,
+  ctx: KeyContext,
+  model: string,
+  sessionCandidates: SupplierCandidate[],
+  opts?: {
+    onPreflightOk?: () => void;
+    managedDemo?: boolean;
+  },
+): Promise<SessionRow> {
   const primary = sessionCandidates[0];
   const pf = await preflight(deps.chain, ctx.walletKey.address, primary);
   if (!pf.ok) {
