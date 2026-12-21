@@ -493,6 +493,7 @@ A caller timeout does not release a transaction that is still running.
 | `WALLET_CONFIRM_POLL_INTERVAL_MS` | `1000` | Wait between two checks for a submitted wallet transaction |
 
 Queued jobs hold no supplier and spend no funds.
+Queued jobs that ask for the same model share one running supplier lookup; no answer of a lookup is kept.
 A full queue returns HTTP 429 with `concurrency_queue_full`.
 An admission timeout returns HTTP 503 with `supplier_capacity_timeout`.
 Both responses include `Retry-After: 1`.

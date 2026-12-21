@@ -270,6 +270,87 @@ export async function selectCandidates(opts: SelectSupplierOpts): Promise<Suppli
   );
 }
 
+interface SharedSelection {
+  promise: Promise<SupplierCandidate[]>;
+  controller: AbortController;
+  waiters: number;
+}
+
+/** The selections that run now, for each scope. An entry leaves the map when its selection ends. */
+const runningSelections = new WeakMap<object, Map<string, SharedSelection>>();
+
+/**
+ * selectCandidates for jobs that wait for admission. Each waiting job asks again every 250 ms, and when every cached
+ * status is busy each question also reads the live `/status` of every matching supplier. Callers of one `scope` (one
+ * gateway) that ask the same question while a selection for it runs get the answer of that selection, so the load on
+ * the indexer and on the suppliers does not grow with the number of waiting jobs.
+ *
+ * Only a running selection is shared, and no answer is kept: a caller that asks alone gets what selectCandidates
+ * gives. A shared answer was asked for a short time before, as any answer of the indexer was. The reservation in SQLite
+ * decides which job gets a supplier, not this list.
+ *
+ * `signal` ends the wait of its own caller only, with the reason of the signal, as a fetch does. The selection itself
+ * stops when no caller waits for it any more.
+ */
+export function selectCandidatesShared(
+  scope: object,
+  opts: Omit<SelectSupplierOpts, "signal" | "ignoreStatusFor">,
+  signal?: AbortSignal,
+): Promise<SupplierCandidate[]> {
+  if (signal?.aborted) return Promise.reject(signal.reason);
+  let running = runningSelections.get(scope);
+  if (running === undefined) {
+    running = new Map();
+    runningSelections.set(scope, running);
+  }
+  const selections = running;
+  const key = JSON.stringify([
+    opts.indexerUrl, opts.capabilityId, opts.model,
+    opts.supplierPkh ?? null, opts.preferredSupplierPkh ?? null, opts.newAdvertsOnly ?? false,
+  ]);
+  let selection = selections.get(key);
+  if (selection === undefined) {
+    const controller = new AbortController();
+    const started: SharedSelection = {
+      promise: selectCandidates({ ...opts, signal: controller.signal }),
+      controller,
+      waiters: 0,
+    };
+    const forget = (): void => {
+      if (selections.get(key) === started) selections.delete(key);
+    };
+    // Both handlers: a selection that no caller waits for any more must not end as an unhandled rejection.
+    started.promise.then(forget, forget);
+    selections.set(key, started);
+    selection = started;
+  }
+  const shared = selection;
+  shared.waiters += 1;
+  return new Promise<SupplierCandidate[]>((resolve, reject) => {
+    const onAbort = (): void => {
+      shared.waiters -= 1;
+      if (shared.waiters === 0) {
+        // The next caller starts a new selection: it must not join one that is stopping.
+        if (selections.get(key) === shared) selections.delete(key);
+        shared.controller.abort(signal?.reason);
+      }
+      reject(signal?.reason);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    shared.promise.then(
+      (candidates) => {
+        signal?.removeEventListener("abort", onAbort);
+        // A copy for each caller: the callers filter and reorder their own list.
+        resolve([...candidates]);
+      },
+      (error: unknown) => {
+        signal?.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 /** Distinct models across routable Active suppliers (for GET /openai/v1/models).
  * Pass capabilityId to list only models under one capability (demo keys see
  * only llm.chat.v1 models — the session-backed executor's routing target).
