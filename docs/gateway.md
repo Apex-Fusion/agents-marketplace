@@ -558,6 +558,7 @@ for that request. It does not use heuristic prefix matching.
 
 To open a session, the gateway first selects the suppliers and reads their capability, and then takes the wallet lock for the balance check and the escrow.
 A slow indexer or a slow supplier does not hold the wallet of the key.
+A lookup that does not end in 180 s returns HTTP 503 with `supplier_lookup_timeout`, and no payment has started.
 
 Settlement follows `CHAT_SETTLE_MODE`. Full mode uses Claim and Submit, with
 gateway settlement and recovery handling the Submitted escrow. Ticket mode

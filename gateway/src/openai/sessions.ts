@@ -19,12 +19,12 @@ import {
 import { SupplierError, type StartChatResult } from "@marketplace/buyer/sdk";
 import type { GatewayDeps } from "../deps.js";
 import type { ApiKeyRow, SessionRow } from "../db/store.js";
-import type { KeyContext } from "../sdk/registry.js";
+import { DEFAULT_MUTEX_TIMEOUT_MS, type KeyContext } from "../sdk/registry.js";
 import { selectCandidates, type SupplierCandidate } from "../routing/selectSupplier.js";
 import { newAdvertsOnly } from "../routing/escrowSwitch.js";
 import { preflight } from "../onchain/preflight.js";
 import { seal } from "../crypto/seal.js";
-import { badRequest, notFound, paymentRequired, toGatewayError } from "./errors.js";
+import { GatewayError, badRequest, notFound, paymentRequired, toGatewayError } from "./errors.js";
 import { isResponseObject } from "./shapes.js";
 
 export const CAPABILITY = "llm.chat.v1";
@@ -49,10 +49,11 @@ interface ResponsesCapability {
 async function readResponsesCapability(
   deps: GatewayDeps,
   baseUrl: string,
+  signal?: AbortSignal,
 ): Promise<ResponsesCapability> {
   const capabilityResponse = await deps.fetchFn(
     `${baseUrl.replace(/\/+$/, "")}/capability`,
-    { headers: { accept: "application/json" } },
+    { headers: { accept: "application/json" }, signal },
   );
   if (!capabilityResponse.ok) {
     throw toGatewayError(new SupplierError("supplier_http_error", {
@@ -105,6 +106,28 @@ export async function selectSessionCandidates(
     responseRequest?: ResponseRequest;
   },
 ): Promise<SupplierCandidate[]> {
+  // In the wallet lock these reads ended for the caller at the deadline of the lock. They keep that deadline here.
+  const deadline = AbortSignal.timeout(DEFAULT_MUTEX_TIMEOUT_MS);
+  try {
+    return await readSessionCandidates(deps, model, deadline, opts);
+  } catch (error) {
+    if (deadline.aborted) {
+      throw new GatewayError(503, "server_error", "supplier_lookup_timeout", "the supplier lookup did not end in time; no payment has started");
+    }
+    throw error;
+  }
+}
+
+async function readSessionCandidates(
+  deps: GatewayDeps,
+  model: string,
+  signal: AbortSignal,
+  opts?: {
+    ignoreStatusFor?: ReadonlySet<string>;
+    supplierPkh?: string;
+    responseRequest?: ResponseRequest;
+  },
+): Promise<SupplierCandidate[]> {
   const candidates = await selectCandidates({
     indexerUrl: deps.config.indexerUrl,
     model,
@@ -112,6 +135,7 @@ export async function selectSessionCandidates(
     supplierPkh: opts?.supplierPkh,
     preferredSupplierPkh: deps.config.preferredSupplierPkh,
     fetchFn: deps.fetchFn,
+    signal,
     ignoreStatusFor: opts?.ignoreStatusFor,
     newAdvertsOnly: await newAdvertsOnly(deps),
   });
@@ -129,7 +153,7 @@ export async function selectSessionCandidates(
     let incompatibility: ResponseCompatibilityError | undefined;
     for (const candidate of candidates) {
       try {
-        const capability = await readResponsesCapability(deps, candidate.endpointUrl);
+        const capability = await readResponsesCapability(deps, candidate.endpointUrl, signal);
         const problem = responseCompatibilityError(
           opts.responseRequest,
           capability.upstream_api,
