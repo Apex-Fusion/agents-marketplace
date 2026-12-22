@@ -258,6 +258,12 @@ export interface SubmitOcrOptions {
   payment_lovelace: bigint;
   /** Wait (ms) between two polls of a running supplier job. Defaults to 2_000. */
   pollIntervalMs?: number;
+  /**
+   * Called one time when the wallet part of the call is over: the escrow is posted and the wait for its confirmation has ended.
+   * submitOcr sends no transaction after it, so a caller that holds a wallet lock for the post can release the lock here. It is
+   * not called when the post fails: the call then rejects.
+   */
+  onEscrowPosted?: () => void;
 }
 
 /**

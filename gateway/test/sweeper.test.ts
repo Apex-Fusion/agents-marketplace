@@ -41,6 +41,7 @@ import { genPrivKeyHex, deriveWalletKey } from "../src/wallet.js";
 import { seal } from "../src/crypto/seal.js";
 import { hashApiKey } from "../src/middleware/apiKeyAuth.js";
 import { runSweepOnce } from "../src/sweeper.js";
+import { runOcrJob } from "../src/ocr/inFlight.js";
 import { transcripts } from "../src/openai/transcripts.js";
 import type { GatewayDeps } from "../src/deps.js";
 import type { EscrowRow } from "../src/onchain/settle.js";
@@ -211,6 +212,39 @@ describe("sweeper — reclaim gating + settled-refs memory", () => {
     await runSweepOnce(deps, settle);
 
     expect(settle.reclaim).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("sweeper — the escrow of an OCR request that still runs", () => {
+  it("leaves an escrow posted since the request started to the request, and reclaims an older one", async () => {
+    const started = Date.now();
+    // Only `Date` is fake: the request starts at `started`, and the sweep runs 40 minutes later, when both escrows can be reclaimed.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(started);
+    try {
+      const older = openRow("0", { utxo_ref: `${randomBytes(32).toString("hex")}#0`, posted_at: started - 1, deliver_by: started + 60_000 });
+      const own = openRow("0", { utxo_ref: `${randomBytes(32).toString("hex")}#0`, posted_at: started, deliver_by: started + 60_000 });
+      const { deps, keyRow } = makeSweepDeps({ chatSettleMode: "full", escrows: [older, own] });
+      let endRequest: () => void = () => undefined;
+      const request = runOcrJob(deps, keyRow.wallet_pkh, () => new Promise<void>((resolve) => {
+        endRequest = resolve;
+      }), 0);
+      // The request starts when its turn in the OCR lock comes.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      vi.setSystemTime(started + 40 * 60 * 1000);
+      const settle = settleOk();
+
+      await runSweepOnce(deps, settle);
+
+      const reclaim = settle.reclaim as unknown as Mock;
+      expect(reclaim).toHaveBeenCalledTimes(1);
+      const [, , ref] = reclaim.mock.calls[0] as [unknown, WalletKey, { txHash: string; index: number }];
+      expect(`${ref.txHash}#${ref.index}`).toBe(older.utxo_ref);
+      endRequest();
+      await request;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

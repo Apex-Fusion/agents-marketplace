@@ -3,10 +3,17 @@
  *
  * One escrow per page against a model-scoped `ocr.page.extract.<model>.v1`
  * supplier (config.ocrCapabilityId). Lifecycle mirrors the one-shot chat
- * path, all inside the per-key mutex: parse → select supplier → preflight →
- * per-candidate live busy pre-check → submitOcr (escrow → supplier call →
- * receipt verify) → resolve Submitted ref → Accept (awaited) → record usage
- * → wallet-health → respond.
+ * path: parse → select supplier → preflight → per-candidate live busy
+ * pre-check → submitOcr (escrow → supplier call → receipt verify) → resolve
+ * Submitted ref → Accept (awaited) → record usage → respond; the wallet
+ * re-shape follows.
+ *
+ * Locks: the OCR requests of one wallet run one after the other
+ * (ocr/inFlight.ts). A request holds the wallet lock of the key two times:
+ * for the preflight, the busy pre-check and the escrow post until its
+ * confirmation, and for the Accept. The supplier's work, the receipt check
+ * and the search for the Submitted ref run without it, so the other requests
+ * of the key (chat, withdrawal) do not wait for a page.
  *
  * Response (200):
  *   {
@@ -52,6 +59,7 @@ import { preflight } from "../onchain/preflight.js";
 import { resolveSubmittedRef, acceptAndConfirm, oneShotBudgetMs } from "../onchain/settle.js";
 import { keepReceipt } from "../onchain/receipts.js";
 import { ensureWalletHealthy } from "../walletHealth.js";
+import { runOcrJob } from "./inFlight.js";
 import { badRequest, forbidden, notFound, paymentRequired, toGatewayError } from "../openai/errors.js";
 
 /** Operator-model v0: HAL8 operates both the custodial buyer and the
@@ -221,9 +229,12 @@ export function makeOcrExtractHandler(deps: GatewayDeps) {
           : `no available supplier for model "${parsed.model}" under "${capabilityId}"`,
       );
     }
-    await ctx.mutex.run(
+    // A wallet queue that is full refuses the request here, before any work, as it did when the whole request ran in that lock.
+    ctx.mutex.assertNotFull("ocr");
+    await runOcrJob(
+      deps,
+      ctx.walletKey.pubKeyHash,
       () => runOcrOneShot(deps, keyRow.id, ctx, parsed, candidates, attribution, res),
-      "ocr",
       oneShotBudgetMs(Math.max(...candidates.map((c) => c.maxProcessingMs))),
     );
   });
@@ -254,22 +265,7 @@ async function runOcrOneShot(
 
   try {
     const primary = candidates[0];
-    const pf = await preflight(chain, ctx.walletKey.address, primary);
-    if (!pf.ok) {
-      throw paymentRequired(
-        pf.collateralOk
-          ? "insufficient balance for this request"
-          : "wallet has no pure-AP3X UTxO ≥ 5 AP3X for collateral; deposit a little more AP3X",
-        {
-          x_vector: {
-            required_lovelace: pf.requiredLovelace.toString(),
-            available_lovelace: pf.availableLovelace.toString(),
-            collateral_ok: pf.collateralOk,
-            deposit_address: ctx.walletKey.address,
-          },
-        },
-      );
-    }
+    let preflightOk = false;
 
     // Submit. Fall back to the next supplier ONLY on a pre-post
     // TxConstructionError (no escrow was posted). A SupplierError means the
@@ -287,10 +283,65 @@ async function runOcrOneShot(
     // submitOcr's return value (I2 follow-up).
     let lastErr: unknown;
     for (const cand of candidates) {
-      // Live pre-check, run right here (not once at the top of the request):
-      // skip a candidate that is busy right now instead of paying to find
-      // out. See isSupplierBusy's docstring for the exact signal + posture.
-      if (await isSupplierBusy(cand.endpointUrl, fetchFn)) {
+      // The wallet part of the attempt, in the wallet lock: the balance check (one time), the busy pre-check and the escrow post
+      // until its confirmation. submitOcr starts in the lock, because it may send a transaction only there. The lock ends when
+      // the SDK says that the wallet part is over (onEscrowPosted), or when the call ended before that. The rest of the call
+      // (the supplier's work, the receipt check) sends no transaction and runs without the lock.
+      const attempt = await ctx.mutex.run(async (): Promise<{ call: Promise<SubmitOcrResult> } | null> => {
+        if (!preflightOk) {
+          const pf = await preflight(chain, ctx.walletKey.address, primary);
+          if (!pf.ok) {
+            throw paymentRequired(
+              pf.collateralOk
+                ? "insufficient balance for this request"
+                : "wallet has no pure-AP3X UTxO ≥ 5 AP3X for collateral; deposit a little more AP3X",
+              {
+                x_vector: {
+                  required_lovelace: pf.requiredLovelace.toString(),
+                  available_lovelace: pf.availableLovelace.toString(),
+                  collateral_ok: pf.collateralOk,
+                  deposit_address: ctx.walletKey.address,
+                },
+              },
+            );
+          }
+          preflightOk = true;
+        }
+
+        // Live pre-check, run right here (not once at the top of the request):
+        // skip a candidate that is busy right now instead of paying to find
+        // out. See isSupplierBusy's docstring for the exact signal + posture.
+        if (await isSupplierBusy(cand.endpointUrl, fetchFn)) return null;
+
+        let walletPartOver: () => void = () => undefined;
+        const posted = new Promise<void>((resolve) => {
+          walletPartOver = resolve;
+        });
+        // The listener lives only in the lock. There, the one escrow that this SDK can post is the escrow of this attempt;
+        // later, another request of the key can post its own.
+        const onProgress = (ev: unknown): void => {
+          const e = ev as ProgressEvent;
+          if (e.type === "escrow_posted" && e.escrow_ref) escrowRefStr = e.escrow_ref;
+        };
+        ctx.sdk.on("progress", onProgress);
+        try {
+          const call = ctx.sdk.submitOcr({
+            advertRef: cand.advertRef,
+            image_b64: parsed.image_b64,
+            mime: parsed.mime,
+            output_format: parsed.output_format,
+            payment_lovelace: cand.priceLovelace,
+            pollIntervalMs: config.oneShotPollIntervalMs,
+            onEscrowPosted: walletPartOver,
+          });
+          const ended = call.then(() => undefined, () => undefined);
+          await Promise.race([posted, ended]);
+          return { call };
+        } finally {
+          ctx.sdk.off("progress", onProgress);
+        }
+      }, "ocr-post", 0);
+      if (attempt === null) {
         lastErr = new SupplierError("supplier_busy", {
           status: 409,
           message: "supplier is busy with another job",
@@ -298,28 +349,14 @@ async function runOcrOneShot(
         continue;
       }
 
-      const onProgress = (ev: unknown): void => {
-        const e = ev as ProgressEvent;
-        if (e.type === "escrow_posted" && e.escrow_ref) escrowRefStr = e.escrow_ref;
-      };
-      ctx.sdk.on("progress", onProgress);
       try {
-        result = await ctx.sdk.submitOcr({
-          advertRef: cand.advertRef,
-          image_b64: parsed.image_b64,
-          mime: parsed.mime,
-          output_format: parsed.output_format,
-          payment_lovelace: cand.priceLovelace,
-          pollIntervalMs: config.oneShotPollIntervalMs,
-        });
+        result = await attempt.call;
         used = cand;
         break;
       } catch (err) {
         lastErr = err;
         if (err instanceof TxConstructionError) continue;
         throw err;
-      } finally {
-        ctx.sdk.off("progress", onProgress);
       }
     }
     if (!result || !used) {
@@ -343,7 +380,7 @@ async function runOcrOneShot(
       },
       fetchFn,
     });
-    await acceptAndConfirm(chain, ctx.walletKey, submittedRef);
+    await ctx.mutex.run(() => acceptAndConfirm(chain, ctx.walletKey, submittedRef), "ocr-accept", 0);
 
     recordOcrUsage(store, {
       keyId,
@@ -374,8 +411,10 @@ async function runOcrOneShot(
     }));
 
     // Re-shape the wallet ({collateral, working}) so the next request keeps
-    // a valid collateral UTxO. Best-effort; serialized by the mutex.
-    await ensureWalletHealthy(chain, ctx.walletKey).catch((e) =>
+    // a valid collateral UTxO. Best-effort; serialized by the mutex. It takes
+    // its place in the wallet lock here, before the next OCR request of the
+    // wallet can ask for its own; the answer does not wait for it.
+    void ctx.mutex.run(() => ensureWalletHealthy(chain, ctx.walletKey), "ocr-wallet-health", 0).catch((e) =>
       // eslint-disable-next-line no-console
       console.error("[gateway] wallet-health after ocr:", e instanceof Error ? e.message : e),
     );

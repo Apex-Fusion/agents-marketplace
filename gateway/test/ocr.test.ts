@@ -10,7 +10,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { tmpdir } from "os";
 import { join } from "path";
-import { randomBytes, randomUUID } from "crypto";
+import { createHash, randomBytes, randomUUID } from "crypto";
 import request from "supertest";
 import { createApp } from "../src/server.js";
 import { GatewayStore } from "../src/db/store.js";
@@ -22,6 +22,11 @@ import { venueAttribution } from "../src/ocr/extract.js";
 import type { GatewayDeps } from "../src/deps.js";
 import { buildSampleGatewayConfig } from "../../tests/fixtures/gateway-side/sample-config.js";
 import { SupplierError } from "@marketplace/buyer/sdk";
+import { MockChainProvider } from "@marketplace/shared/chain";
+import { canonicalize, encodeAdvertDatum } from "@marketplace/shared/cbor";
+import { buildReceipt, signReceipt } from "@marketplace/shared/receipt";
+import { ocrPromptHash } from "@marketplace/shared/tx";
+import { loadBlueprint } from "../../packages/shared/src/tx/blueprint.js";
 
 // The one-shot settle step (resolveSubmittedRef → acceptAndConfirm) talks to
 // the live indexer + chain; the happy-path route test below only needs to
@@ -61,7 +66,10 @@ const OCR_SUPPLIER = {
   status: "free",
 };
 
-function makeDeps(fetchFn?: typeof globalThis.fetch, overrides?: { chain?: GatewayDeps["chain"] }): GatewayDeps {
+function makeDeps(
+  fetchFn?: typeof globalThis.fetch,
+  overrides?: { chain?: GatewayDeps["chain"]; sdkFetchFn?: typeof globalThis.fetch },
+): GatewayDeps {
   const dbDir = join(tmpdir(), `gw-ocr-test-${randomUUID()}`);
   const store = new GatewayStore(dbDir);
   const config = buildSampleGatewayConfig({ masterKeyHex: MASTER, dbDir });
@@ -73,6 +81,7 @@ function makeDeps(fetchFn?: typeof globalThis.fetch, overrides?: { chain?: Gatew
     networkId: config.networkId,
     masterKeyHex: config.masterKeyHex,
     max: config.sdkRegistryMax,
+    fetchFn: overrides?.sdkFetchFn,
   });
   const defaultFetch = (async () => new Response("[]", { status: 200 })) as unknown as typeof globalThis.fetch;
   return { config, store, chain, registry, fetchFn: fetchFn ?? defaultFetch };
@@ -519,5 +528,141 @@ describe("POST /v1/ocr/extract - busy pre-check", () => {
     // The candidate was still tried despite the failed pre-check.
     expect(submitOcr).toHaveBeenCalledTimes(1);
     expect(res.status).toBe(200);
+  });
+});
+
+// ─── Wallet lock - free while the supplier works on the page ────────────────
+//
+// The suites above replace submitOcr, so they never reach the point where the SDK says that the wallet part of the call is over
+// (onEscrowPosted). This case runs the real submitOcr on the mock chain. The supplier holds its answer, and in that time another
+// wallet operation of the same key must run. The settle step stays the stub of the top of this file.
+
+describe("POST /v1/ocr/extract - the wallet lock while the supplier works", () => {
+  it("runs another wallet operation of the key before the supplier answers", async () => {
+    const supplierKey = deriveWalletKey(genPrivKeyHex(), 0);
+    const advertRef = { txHash: "ad".repeat(32), index: 0 };
+    const endpoint = "https://ocr.example.test";
+    const advert = {
+      supplier_pkh: supplierKey.pubKeyHash,
+      capability_id: OCR_SUPPLIER.capability_id,
+      model: OCR_SUPPLIER.model,
+      max_output_tokens: 4096,
+      max_processing_ms: 300_000,
+      price_lovelace: 200_000n,
+      supplier_bond_lovelace: 1_000_000n,
+      buyer_bond_lovelace: 1_000_000n,
+      endpoint_url: endpoint,
+      detail_uri: "",
+      detail_hash: "a".repeat(64),
+      advertised_at: Date.now(),
+      status: "Active" as const,
+    };
+
+    const chain = new MockChainProvider();
+    chain.advanceSlot(Math.floor(Date.now() / 1_000));
+    chain.seed({
+      ref: advertRef,
+      address: loadBlueprint().advertScriptAddress(0),
+      lovelace: 2_000_000n,
+      assets: {},
+      datumHex: encodeAdvertDatum(advert),
+      scriptRef: null,
+    });
+
+    // The supplier: it takes the request, says so, and answers only after release().
+    let supplierWorks: () => void = () => undefined;
+    const working = new Promise<void>((resolve) => {
+      supplierWorks = resolve;
+    });
+    let release: () => void = () => undefined;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const content = "# Page 1";
+    const fetchFn = (async (url: unknown, init?: { method?: string; headers?: Record<string, string> }) => {
+      const u = String(url);
+      if (u === `${endpoint}/v1/ocr/extract` && init?.method === "POST") {
+        const escrowRef = init.headers?.["X-Escrow-Ref"] ?? "";
+        supplierWorks();
+        await released;
+        const signed = signReceipt(
+          buildReceipt({
+            prompt_hash: ocrPromptHash(validBody()),
+            response_hash: createHash("sha256")
+              .update(canonicalize({ content, output_format: "markdown" }), "utf8")
+              .digest("hex"),
+            model: advert.model,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            wallclock_ms: 1_000,
+            supplier_pkh: supplierKey.pubKeyHash,
+            escrow_ref: escrowRef,
+          }),
+          supplierKey.privateKeyHex,
+        );
+        return new Response(
+          JSON.stringify({
+            output_format: "markdown",
+            content,
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            receipt: signed.receipt,
+            receipt_signature: signed.signature,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (u.includes("/suppliers")) {
+        return new Response(
+          JSON.stringify([{
+            ...OCR_SUPPLIER,
+            utxo_ref: `${advertRef.txHash}#${advertRef.index}`,
+            supplier_pkh: supplierKey.pubKeyHash,
+            max_processing_ms: advert.max_processing_ms,
+            endpoint_url: endpoint,
+          }]),
+          { status: 200 },
+        );
+      }
+      return new Response("[]", { status: 200 });
+    }) as unknown as typeof globalThis.fetch;
+
+    const deps = makeDeps(fetchFn, { chain: chain as unknown as GatewayDeps["chain"], sdkFetchFn: fetchFn });
+    const rawKey = makeKey(deps, 0);
+    const keyRow = deps.store.getKeyByHash(hashApiKey(rawKey))!;
+    const ctx = deps.registry.getContext(keyRow);
+    chain.seed({
+      ref: { txHash: "fe".repeat(32), index: 0 },
+      address: ctx.walletKey.address,
+      lovelace: 20_000_000n,
+      assets: {},
+      datumHex: null,
+      scriptRef: null,
+    });
+
+    // supertest sends the request at then().
+    const answer = request(createApp(deps))
+      .post("/v1/ocr/extract")
+      .set("Authorization", `Bearer ${rawKey}`)
+      .send(validBody())
+      .then((res) => res);
+
+    try {
+      // A request that ends before the supplier has its job shows its body here.
+      const first = await Promise.race([
+        working.then(() => "the supplier works"),
+        answer.then((res) => res.body as unknown),
+      ]);
+      expect(first).toBe("the supplier works");
+
+      // The escrow is posted and the supplier has not answered. A wallet operation of the same key runs now. With the lock held
+      // for the whole request, it waits for the answer of the supplier, which does not come before release().
+      await expect(ctx.mutex.run(async () => "ran", "probe", 5_000)).resolves.toBe("ran");
+    } finally {
+      release();
+    }
+
+    const res = await answer;
+    expect(res.status).toBe(200);
+    expect(res.body.content).toBe(content);
   });
 });
