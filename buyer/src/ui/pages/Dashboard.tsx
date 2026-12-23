@@ -1,10 +1,10 @@
 /**
  * buyer/src/ui/pages/Dashboard.tsx — marketplace stats from the indexer.
  *
- * Reads GET /suppliers (every active advert with its live status) and
- * GET /healthz, every 15 s. The page has no dispute stats on purpose: one
- * GET /disputes can make the indexer build its whole case list again, which
- * blocks its only thread for about 2 s.
+ * Every 15 s it reads GET /suppliers (every active advert with its live
+ * status), GET /stats (totals over all jobs) and GET /healthz. The page has no
+ * dispute stats on purpose: one GET /disputes can make the indexer build its
+ * whole case list again, which blocks its only thread for about 2 s.
  */
 
 import { useEffect, useState } from "react";
@@ -12,6 +12,13 @@ import { useMarketplace } from "../state/MarketplaceContext.js";
 import { getJson } from "../components/IdentityBits.js";
 import Metric from "../components/Metric.js";
 import type { SupplierView } from "../../sdk/types.js";
+
+/** GET /stats of the indexer. */
+interface JobTotals {
+  jobs_posted: number;
+  jobs_paid: number;
+  paid_lovelace: string;
+}
 
 /** The fields of GET /healthz of the indexer that this page shows. */
 interface IndexerHealth {
@@ -21,7 +28,8 @@ interface IndexerHealth {
 
 interface Snapshot {
   suppliers: SupplierView[];
-  /** null: the indexer gave no health answer. */
+  /** null, also for `health`: the indexer gave no answer. */
+  jobs: JobTotals | null;
   health: IndexerHealth | null;
 }
 
@@ -35,10 +43,14 @@ export default function Dashboard() {
   useEffect(() => {
     let cancelled = false;
     const load = (): void => {
-      Promise.all([marketplace.discoverSuppliers(), getJson("/v1/indexer/healthz")])
-        .then(([suppliers, { status, body }]) => {
+      Promise.all([marketplace.discoverSuppliers(), getJson("/v1/indexer/stats"), getJson("/v1/indexer/healthz")])
+        .then(([suppliers, stats, healthz]) => {
           if (cancelled) return;
-          setData({ suppliers, health: status === 200 ? (body as IndexerHealth | null) : null });
+          setData({
+            suppliers,
+            jobs: stats.status === 200 ? (stats.body as JobTotals | null) : null,
+            health: healthz.status === 200 ? (healthz.body as IndexerHealth | null) : null,
+          });
           setError(null);
         })
         .catch((err: Error) => {
@@ -67,14 +79,26 @@ export default function Dashboard() {
   );
 }
 
-function Stats({ suppliers, health }: Snapshot) {
+function Stats({ suppliers, jobs, health }: Snapshot) {
   const online = suppliers.filter((s) => s.status === "free" || s.status === "working");
   // A supplier reports "working" only when all its job slots are taken.
   const full = online.filter((s) => s.status === "working").length;
   const prices = online.map((s) => Number(s.price_lovelace) / 1_000_000).sort((a, b) => a - b);
   const weekAgo = Date.now() - WEEK_MS;
   return (
-    <section className="grid gap-3 rounded-lg border border-gray-200 bg-white p-4 shadow-sm sm:grid-cols-2 lg:grid-cols-3">
+    <section className="grid gap-3 rounded-lg border border-gray-200 bg-white p-4 shadow-sm sm:grid-cols-2 lg:grid-cols-4">
+      <Metric
+        label="Total jobs"
+        value={jobs === null ? "—" : jobs.jobs_posted.toLocaleString()}
+        detail={jobs === null ? "no answer from the indexer" : `${jobs.jobs_paid.toLocaleString()} paid`}
+      />
+      <Metric
+        label="AP3X volume"
+        value={jobs === null
+          ? "—"
+          : `${(Number(jobs.paid_lovelace) / 1_000_000).toLocaleString(undefined, { maximumFractionDigits: 2 })} AP3X`}
+        detail={jobs === null ? "no answer from the indexer" : "paid to suppliers"}
+      />
       <Metric
         label="Suppliers online"
         value={String(online.length)}
@@ -103,7 +127,7 @@ function Stats({ suppliers, health }: Snapshot) {
       <Metric
         label="Indexer"
         value={health === null ? "—" : health.ok ? "In sync" : "Not in sync"}
-        detail={health === null ? "no health answer" : `${health.lag_slots ?? "unknown"} slots behind the last known tip`}
+        detail={health === null ? "no answer from the indexer" : `${health.lag_slots ?? "unknown"} slots behind the last known tip`}
       />
     </section>
   );
