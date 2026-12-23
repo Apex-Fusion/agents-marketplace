@@ -70,8 +70,8 @@ async function main(): Promise<void> {
     );
   }
 
-  // GET /stats keeps its totals in memory. The first count reads all the job events (about 2 s
-  // with a cold disk cache), so it runs before the server takes requests.
+  // GET /stats keeps its totals in memory. The first count reads all the job events (5 s with a
+  // cold disk cache on 2026-12-23), so it runs before the server takes requests.
   cache.getJobTotals();
 
   const source = new OgmiosSource(config.ogmiosUrl, {
