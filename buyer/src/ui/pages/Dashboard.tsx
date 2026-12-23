@@ -1,11 +1,12 @@
 /**
  * buyer/src/ui/pages/Dashboard.tsx — supplier list + capability-routed task form.
  *
- * Calls marketplace.discoverSuppliers() on mount; renders a SupplierCard
- * per result. Offline suppliers stay in state but are not displayed. Once a
- * supplier is selected, the task form (e.g. the chat window) renders ABOVE
- * the grid — directly under the page title — and the component is picked
- * from `CAPABILITY_FORMS` based on the supplier's `capability_id`.
+ * Calls marketplace.discoverSuppliers() on mount; renders one closed group
+ * per capability, with a SupplierCard per supplier inside. Offline suppliers
+ * stay in state but are not displayed. Once a supplier is selected, the task
+ * form (e.g. the chat window) renders ABOVE the groups — directly under the
+ * page title — and the component is picked from `CAPABILITY_FORMS` based on
+ * the supplier's `capability_id`.
  *
  * Capabilities (current registry):
  *
@@ -20,7 +21,7 @@
  * `discoverSuppliers()` automatically and the dispatch table below resolves it.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useMarketplace } from "../state/MarketplaceContext.js";
 import SupplierCard from "../components/SupplierCard.js";
 import { useSummaries } from "../components/IdentityBits.js";
@@ -93,13 +94,47 @@ const KIMI_DEMO_SUPPLIER: SupplierView = {
   agent_id: null,
 };
 
+/** Capability, then model, then price. The other sort orders use it for equal values. */
+function byName(a: SupplierView, b: SupplierView): number {
+  return a.capability_id.localeCompare(b.capability_id)
+    || a.model.localeCompare(b.model)
+    || Number(a.price_lovelace) - Number(b.price_lovelace);
+}
+
+const SORTS = {
+  name: { label: "Name", compare: byName },
+  priceAsc: {
+    label: "Price, low to high",
+    compare: (a, b) => Number(a.price_lovelace) - Number(b.price_lovelace) || byName(a, b),
+  },
+  priceDesc: {
+    label: "Price, high to low",
+    compare: (a, b) => Number(b.price_lovelace) - Number(a.price_lovelace) || byName(a, b),
+  },
+  newest: { label: "Newest", compare: (a, b) => b.advertised_at - a.advertised_at || byName(a, b) },
+} satisfies Record<string, { label: string; compare: (a: SupplierView, b: SupplierView) => number }>;
+
+/** A group stands where its first supplier stands, so the sort of the suppliers also orders the groups. */
+function groupByCapability(suppliers: SupplierView[]): Map<string, SupplierView[]> {
+  const groups = new Map<string, SupplierView[]>();
+  for (const s of suppliers) {
+    const group = groups.get(s.capability_id);
+    if (group) group.push(s);
+    else groups.set(s.capability_id, [s]);
+  }
+  return groups;
+}
+
 export default function Dashboard() {
   const marketplace = useMarketplace();
   const [suppliers, setSuppliers] = useState<SupplierView[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<SupplierView | null>(null);
+  const [sort, setSort] = useState<keyof typeof SORTS>("name");
+  // Display-only filter: discovery and selection are unchanged.
+  const visible = suppliers.filter((s) => s.status !== "offline").sort(SORTS[sort].compare);
   // One summaries call for the DID badges of all cards.
-  const identities = useSummaries(suppliers.map((s) => s.agent_id));
+  const identities = useSummaries(visible.map((s) => s.agent_id));
 
   useEffect(() => {
     let cancelled = false;
@@ -132,7 +167,21 @@ export default function Dashboard() {
 
   return (
     <div className="space-y-6">
-      <h1 className="text-2xl font-semibold">Suppliers</h1>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="text-2xl font-semibold">Suppliers</h1>
+        <label className="flex items-center gap-2 text-sm text-gray-700">
+          Sort by
+          <select
+            value={sort}
+            onChange={(e) => setSort(e.target.value as keyof typeof SORTS)}
+            className="rounded border border-gray-300 bg-white p-2 text-sm"
+          >
+            {Object.entries(SORTS).map(([key, { label }]) => (
+              <option key={key} value={key}>{label}</option>
+            ))}
+          </select>
+        </label>
+      </div>
       {error && (
         <div className="rounded border border-red-300 bg-red-50 p-3 text-sm text-red-700">
           {error}
@@ -150,25 +199,57 @@ export default function Dashboard() {
         </div>
       )}
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-        {suppliers.map((s) =>
-          // Display-only filter: discovery and selection are unchanged.
-          s.status === "offline" ? null : (
-            <SupplierCard
-              key={s.utxo_ref}
-              supplier={s}
-              identity={s.agent_id ? identities[s.agent_id] : undefined}
-              onUse={(sup) => {
-                setSelected(sup);
-                // The form renders above the grid; bring it into view when a
-                // card further down the page was clicked.
-                window.scrollTo({ top: 0, behavior: "smooth" });
-              }}
-            />
-          ),
-        )}
+      <div className="divide-y divide-gray-200 rounded border border-gray-200 bg-white shadow-sm">
+        {[...groupByCapability(visible)].map(([capabilityId, group]) => (
+          <SupplierGroup key={capabilityId} capabilityId={capabilityId} suppliers={group}>
+            {group.map((s) => (
+              <SupplierCard
+                key={s.utxo_ref}
+                supplier={s}
+                identity={s.agent_id ? identities[s.agent_id] : undefined}
+                onUse={(sup) => {
+                  setSelected(sup);
+                  // The form renders above the groups; bring it into view when a
+                  // card further down the page was clicked.
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+              />
+            ))}
+          </SupplierGroup>
+        ))}
       </div>
     </div>
+  );
+}
+
+/** One capability: a row with the supplier count, the models and the price range. A click opens the cards. */
+function SupplierGroup({
+  capabilityId,
+  suppliers,
+  children,
+}: { capabilityId: string; suppliers: SupplierView[]; children: ReactNode }): JSX.Element {
+  const prices = suppliers.map((s) => Number(s.price_lovelace) / 1_000_000);
+  const low = Math.min(...prices);
+  const high = Math.max(...prices);
+  return (
+    <details className="group">
+      <summary className="grid cursor-pointer list-none grid-cols-[auto_minmax(0,1fr)_auto] items-baseline gap-x-4 gap-y-1 px-4 py-2 hover:bg-gray-50 md:grid-cols-[20rem_6rem_minmax(0,1fr)_auto] [&::-webkit-details-marker]:hidden">
+        <h2 className="col-span-3 flex items-baseline gap-2 font-mono text-sm font-medium md:col-span-1">
+          <span aria-hidden="true" className="text-xs text-gray-400 transition-transform group-open:rotate-90">▶</span>
+          <span className="min-w-0 break-words">{capabilityId}</span>
+        </h2>
+        <span className="text-xs text-gray-600">
+          {suppliers.length} {suppliers.length === 1 ? "supplier" : "suppliers"}
+        </span>
+        <span className="truncate text-xs text-gray-500">
+          {[...new Set(suppliers.map((s) => s.model))].join(", ")}
+        </span>
+        <span className="font-mono text-xs">{low === high ? low : `${low}–${high}`} AP3X</span>
+      </summary>
+      <div className="grid grid-cols-1 gap-4 border-t border-gray-200 bg-gray-50 p-4 sm:grid-cols-2 lg:grid-cols-3">
+        {children}
+      </div>
+    </details>
   );
 }
 
