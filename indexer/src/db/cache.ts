@@ -201,6 +201,8 @@ export interface JobTotals {
   paid_lovelace: string;
 }
 
+type JobEvent = Pick<IndexerEventRow, "type" | "utxo_ref"> & { id: number };
+
 /** Inputs of the listing rule that come from configuration and the clock. */
 export interface ListingPolicy {
   /** Switch slot (§9.6). null: legacy adverts stay listed. */
@@ -257,8 +259,8 @@ export class SqliteCache {
   private listing: ListingPolicy;
   /** The reader of getEscrowLineage; its statements are prepared at the first call. */
   private readLineage: ((ref: string) => EscrowLineage | null) | null = null;
-  /** The totals of the events up to `lastEventId`. null: getJobTotals counts from the first event. */
-  private jobTotals: { lastEventId: number; posted: number; paid: number; lovelace: bigint } | null = null;
+  /** What getJobTotals has counted: the live events up to `lastEventId`. */
+  private countedJobs = { lastEventId: 0, posted: 0, paid: 0, lovelace: 0n };
 
   constructor(dbPath: string, options: SqliteCacheOptions = {}) {
     this.dbPath = dbPath;
@@ -925,36 +927,42 @@ export class SqliteCache {
   // ─── Job totals ────────────────────────────────────────────────────────
 
   /**
-   * The totals over all jobs. A full count reads about 100,000 events (0.2 s
-   * on 2026-12-23), so the totals stay in memory and a call adds only the
-   * events after the last call. A rollback that takes back an event drops them.
+   * The totals over all jobs. They stay in memory. The first call reads all
+   * the job events (5 s with a cold disk cache on 2026-12-23), a later call
+   * adds only the new ones, and rollbackTo takes out the ones that it removes.
+   */
+  getJobTotals(): JobTotals {
+    const added = this.db.prepare(
+      `SELECT id, type, utxo_ref FROM events
+       WHERE type IN ('PostEscrow', 'AcceptEscrow', 'ReleaseEscrow') AND rolled_back = 0 AND id > ?`
+    ).all(this.countedJobs.lastEventId) as JobEvent[];
+    this.countedJobs = this.countJobs(added, 1);
+    const { posted, paid, lovelace } = this.countedJobs;
+    return { jobs_posted: posted, jobs_paid: paid, paid_lovelace: lovelace.toString() };
+  }
+
+  /**
+   * `countedJobs` with the jobs of `events` added (`sign` 1) or taken out (-1).
    *
    * The legacy escrow contract compares the payout with payment + bonds and
    * accepts negative amounts. So a job with a negative amount proves no
    * payment, and it does not count as paid.
    */
-  getJobTotals(): JobTotals {
-    const counted = this.jobTotals ?? { lastEventId: 0, posted: 0, paid: 0, lovelace: 0n };
-    const added = this.db.prepare(
-      `SELECT
-         (SELECT coalesce(max(id), 0) FROM events) AS last_id,
-         (SELECT count(*) FROM events WHERE type = 'PostEscrow' AND rolled_back = 0 AND id > @after) AS posted,
-         count(*) AS paid,
-         CAST(coalesce(sum(CAST(s.payment_lovelace AS INTEGER)), 0) AS TEXT) AS lovelace
-       FROM events e
-       JOIN escrows s ON s.utxo_ref = e.utxo_ref
-       WHERE e.type IN ('AcceptEscrow', 'ReleaseEscrow') AND e.rolled_back = 0 AND e.id > @after
-         AND min(CAST(s.payment_lovelace AS INTEGER), CAST(s.buyer_bond_lovelace AS INTEGER),
-                 CAST(s.supplier_bond_lovelace AS INTEGER)) >= 0`
-    ).get({ after: counted.lastEventId }) as { last_id: number; posted: number; paid: number; lovelace: string };
-    const totals = {
-      lastEventId: added.last_id,
-      posted: counted.posted + added.posted,
-      paid: counted.paid + added.paid,
-      lovelace: counted.lovelace + BigInt(added.lovelace),
-    };
-    this.jobTotals = totals;
-    return { jobs_posted: totals.posted, jobs_paid: totals.paid, paid_lovelace: totals.lovelace.toString() };
+  private countJobs(events: readonly JobEvent[], sign: 1 | -1): typeof this.countedJobs {
+    const counted = { ...this.countedJobs };
+    const getAmounts = this.db.prepare(
+      `SELECT payment_lovelace, buyer_bond_lovelace, supplier_bond_lovelace FROM escrows WHERE utxo_ref = ?`
+    ).raw();
+    for (const { id, type, utxo_ref } of events) {
+      counted.lastEventId = Math.max(counted.lastEventId, id);
+      if (type === "PostEscrow") counted.posted += sign;
+      if (type !== "AcceptEscrow" && type !== "ReleaseEscrow") continue;
+      const amounts = (getAmounts.get(utxo_ref) as string[] | undefined)?.map(BigInt);
+      if (!amounts || amounts.some((amount) => amount < 0n)) continue;
+      counted.paid += sign;
+      counted.lovelace += BigInt(sign) * amounts[0]!;
+    }
+    return counted;
   }
 
   // ─── Rollback ──────────────────────────────────────────────────────────
@@ -974,7 +982,8 @@ export class SqliteCache {
   rollbackTo(point: CursorRow | null): string[] {
     // Rows at a slot after `after` come from the rolled-back blocks.
     const after = point === null ? -1 : point.slot;
-    return this.transaction((): string[] => {
+    let countedJobs = this.countedJobs;
+    const agentIds = this.transaction((): string[] => {
       const touched = this.db.prepare(
         `SELECT DISTINCT agent_id FROM utxos
          WHERE agent_id IS NOT NULL AND (created_slot > ? OR spent_slot > ?)
@@ -996,9 +1005,12 @@ export class SqliteCache {
          WHERE advert_ref IN (SELECT utxo_ref FROM advertisements WHERE created_slot > ?)`
       ).run(after);
       this.db.prepare(`DELETE FROM advertisements WHERE created_slot > ?`).run(after);
+      // Before the escrows go: they hold the payments of the removed jobs.
+      const removed = this.db.prepare(
+        `UPDATE events SET rolled_back = 1 WHERE slot > ? AND rolled_back = 0 RETURNING id, type, utxo_ref`
+      ).all(after) as JobEvent[];
+      countedJobs = this.countJobs(removed.filter((e) => e.id <= this.countedJobs.lastEventId), -1);
       this.db.prepare(`DELETE FROM escrows WHERE created_slot > ?`).run(after);
-      const takenBack = this.db.prepare(`UPDATE events SET rolled_back = 1 WHERE slot > ? AND rolled_back = 0`).run(after);
-      if (takenBack.changes > 0) this.jobTotals = null;
       this.db.prepare(`DELETE FROM module1_spends WHERE slot > ?`).run(after);
       this.db.prepare(`DELETE FROM jury_spends WHERE slot > ?`).run(after);
       this.db.prepare(`DELETE FROM jury_outputs WHERE created_slot > ?`).run(after);
@@ -1018,6 +1030,9 @@ export class SqliteCache {
       }
       return touched.map((r) => r.agent_id);
     });
+    // Only after the commit: a failed rollback keeps the events.
+    this.countedJobs = countedJobs;
+    return agentIds;
   }
 
   // ─── Resync (Part 2 §6.4 backfill, recovery) ───────────────────────────

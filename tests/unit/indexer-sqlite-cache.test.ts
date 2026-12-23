@@ -509,6 +509,11 @@ describe("SqliteCache — job totals", () => {
 
     cache.rollbackTo(blockAt(8));
     expect(cache.getJobTotals()).toEqual({ jobs_posted: 5, jobs_paid: 1, paid_lovelace: "2000000" });
+
+    // The event at slot 10 is not counted yet when the rollback removes it. The event at slot 7 never counted as paid.
+    event("PostEscrow", 10);
+    cache.rollbackTo(blockAt(4));
+    expect(cache.getJobTotals()).toEqual({ jobs_posted: 4, jobs_paid: 0, paid_lovelace: "0" });
   });
 });
 
