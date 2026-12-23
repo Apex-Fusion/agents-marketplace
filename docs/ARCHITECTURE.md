@@ -296,6 +296,7 @@ GET /suppliers
 GET /suppliers/{pkh}
 GET /capabilities
 GET /capabilities/{id}/suppliers
+GET /stats
 GET /escrows/{ref}
 GET /escrows?buyer={pkh}|supplier={pkh}
 GET /events?stream=1

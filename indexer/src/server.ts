@@ -11,6 +11,7 @@
  *   GET /suppliers/:pkh
  *   GET /capabilities
  *   GET /capabilities/:id/suppliers
+ *   GET /stats
  *   GET /escrows/:ref
  *   GET /escrows
  *   GET /disputes, GET /agents/:agent_id/jobs
@@ -41,6 +42,7 @@ import type { ChainSyncWorker } from "./follower/worker.js";
 import { DEFAULT_MAX_SYNC_LAG_SLOTS, healthzRouter } from "./routes/healthz.js";
 import { suppliersRouter } from "./routes/suppliers.js";
 import { capabilitiesRouter } from "./routes/capabilities.js";
+import { statsRouter } from "./routes/stats.js";
 import { escrowsRouter } from "./routes/escrows.js";
 import { disputesRouter } from "./routes/disputes.js";
 import { documentsRouter } from "./routes/documents.js";
@@ -94,6 +96,7 @@ export function createApp(deps: IndexerDeps, options?: IndexerAppOptions): Appli
   }));
   app.use(suppliersRouter({ cache: deps.cache }));
   app.use(capabilitiesRouter({ cache: deps.cache }));
+  app.use(statsRouter({ cache: deps.cache }));
   app.use(escrowsRouter({ cache: deps.cache }));
   const networkId = options?.networkId ?? 1;
   const jury = options?.jury ?? [];

@@ -485,6 +485,33 @@ describe("SqliteCache — events", () => {
   });
 });
 
+// ─── Job totals ───────────────────────────────────────────────────────────────
+
+describe("SqliteCache — job totals", () => {
+  it("counts the posted and the paid jobs, also after new events and after a rollback", () => {
+    const cache = open();
+    /** Stores an escrow output and an event on it, both at `slot`. */
+    const event = (type: string, slot: number, amounts: Partial<EscrowRow> = {}): void => {
+      const row = makeEscrowRow({ utxo_ref: `${blockAt(slot).blockHash}#0`, created_slot: slot, ...amounts });
+      cache.upsertEscrow(row);
+      cache.appendEvent({ type, slot, tx_hash: "f".repeat(64), utxo_ref: row.utxo_ref, datum_hex: row.datum_hex, metadata_json: "{}", rolled_back: 0 });
+    };
+    for (const slot of [1, 2, 3, 4]) event("PostEscrow", slot);
+    event("AcceptEscrow", 5, { payment_lovelace: "2000000" });
+    event("ReclaimEscrow", 6, { payment_lovelace: "5000000" });
+    // The legacy contract accepts this job with a payout of 0: the negative bond cancels the payment.
+    event("AcceptEscrow", 7, { payment_lovelace: "9000000000", supplier_bond_lovelace: "-9000000000" });
+    expect(cache.getJobTotals()).toEqual({ jobs_posted: 4, jobs_paid: 1, paid_lovelace: "2000000" });
+
+    event("PostEscrow", 8);
+    event("ReleaseEscrow", 9, { payment_lovelace: "3000000" });
+    expect(cache.getJobTotals()).toEqual({ jobs_posted: 5, jobs_paid: 2, paid_lovelace: "5000000" });
+
+    cache.rollbackTo(blockAt(8));
+    expect(cache.getJobTotals()).toEqual({ jobs_posted: 5, jobs_paid: 1, paid_lovelace: "2000000" });
+  });
+});
+
 // ─── Rollback ─────────────────────────────────────────────────────────────────
 
 describe("SqliteCache — rollbackTo", () => {
