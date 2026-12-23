@@ -137,7 +137,7 @@ Once the audio is sound, this becomes a second supplier deployment:
 2. New wallet (`SUPPLIER_PRIV_KEY_HEX`) so the bond is independent of
    the chat supplier.
 3. `pnpm tx:post-advert` against this host's wallet to publish the
-   capability. The buyer Dashboard then sees two suppliers — one for
+   capability. The Suppliers page of the buyer then shows two suppliers — one for
    `llm.text.generate.v1`, one for `audio.synthesize.v1`.
 
 Out of scope here — file under a future `UX-supplier-tts` task.
