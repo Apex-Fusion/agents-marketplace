@@ -9,7 +9,7 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import App from "../../buyer/src/ui/App.js";
-import Dashboard from "../../buyer/src/ui/pages/Dashboard.js";
+import Suppliers from "../../buyer/src/ui/pages/Suppliers.js";
 import TaskHistory from "../../buyer/src/ui/pages/TaskHistory.js";
 import Wallet from "../../buyer/src/ui/pages/Wallet.js";
 import ApiKeys from "../../buyer/src/ui/pages/ApiKeys.js";
@@ -59,7 +59,7 @@ afterEach(() => {
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 describe("<App /> smoke", () => {
-  it("renders a nav element with links for Dashboard, Tasks, and Wallet", async () => {
+  it("renders a nav element with links for Dashboard, Suppliers, Tasks, and Wallet", async () => {
     // The indexer is unreachable: the Dashboard calls the real discoverSuppliers, which fails with an IndexerError.
     // This case is the only test of that failure branch of Marketplace.discoverSuppliers. The Marketplace binds the stubbed
     // fetch when it is built, so the stub comes first.
@@ -68,12 +68,12 @@ describe("<App /> smoke", () => {
     }));
     render(wrap(<App />, makeMockMarketplace()));
     const hrefs = within(screen.getByRole("navigation")).getAllByRole("link").map((link) => link.getAttribute("href"));
-    expect(hrefs).toEqual(expect.arrayContaining(["/", "/tasks", "/wallet"]));
+    expect(hrefs).toEqual(expect.arrayContaining(["/", "/suppliers", "/tasks", "/wallet"]));
     await act(async () => {});
   });
 });
 
-describe("<Dashboard /> smoke", () => {
+describe("<Suppliers /> smoke", () => {
   it("renders a SupplierCard for each discovered supplier except offline ones", async () => {
     const mp = makeMockMarketplace();
     vi.spyOn(mp, "discoverSuppliers").mockResolvedValue([
@@ -86,8 +86,8 @@ describe("<Dashboard /> smoke", () => {
         status: "offline",
       }),
     ]);
-    render(wrap(<Dashboard />, mp));
-    // The Dashboard hides the offline supplier and adds two demo suppliers (Piper TTS and Kimi chat): (3 - 1) + 2 cards.
+    render(wrap(<Suppliers />, mp));
+    // The page hides the offline supplier and adds two demo suppliers (Piper TTS and Kimi chat): (3 - 1) + 2 cards.
     const cards = await waitFor(() => {
       const found = screen.getAllByTestId("supplier-card");
       expect(found).toHaveLength(4);
@@ -472,12 +472,12 @@ describe("<SupplierCard /> smoke", () => {
   });
 
   it("'Use' button is disabled when supplier.status is 'offline'", () => {
-    render(<SupplierCard supplier={makeSupplierView({ status: "offline" })} />);
+    render(<SupplierCard supplier={makeSupplierView({ status: "offline" })} onUse={() => {}} />);
     expect(screen.getByRole("button")).toBeDisabled();
   });
 
   it("'Use' button is enabled when supplier.status is 'free'", () => {
-    render(<SupplierCard supplier={makeSupplierView({ status: "free" })} />);
+    render(<SupplierCard supplier={makeSupplierView({ status: "free" })} onUse={() => {}} />);
     expect(screen.getByRole("button")).not.toBeDisabled();
   });
 });

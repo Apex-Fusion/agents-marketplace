@@ -275,7 +275,7 @@ export default function TaskHistory() {
       ) : lifecycles.length === 0 ? (
         <p className="text-sm text-gray-500" data-testid="task-history-empty">
           No on-chain lifecycles yet for this buyer. Submit a prompt from the
-          Dashboard to start one.
+          Suppliers page to start one.
         </p>
       ) : (
         <ul className="space-y-3">

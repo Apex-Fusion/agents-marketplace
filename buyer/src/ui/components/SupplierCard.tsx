@@ -1,8 +1,9 @@
 /**
  * buyer/src/ui/components/SupplierCard.tsx — displays a single supplier advert.
  *
- * "Use" button is disabled when supplier.status === "offline".
- * A new advert (agent_id set) shows the agent's DID badge; the Dashboard
+ * With `onUse`, the card has a "Use" button. The button is disabled when
+ * supplier.status === "offline".
+ * A new advert (agent_id set) shows the agent's DID badge; the Suppliers page
  * passes its identity summary (one /v1/identity/summaries call for all cards).
  */
 
@@ -74,16 +75,16 @@ export default function SupplierCard({ supplier, onUse, identity }: SupplierCard
         <span className="font-mono">{formatLovelace(supplier.price_lovelace)}</span>
       </p>
       <p className="text-xs text-gray-400 mt-1 break-all">{supplier.endpoint_url}</p>
-      <button
-        type="button"
-        className="mt-3 w-full rounded bg-blue-600 px-3 py-2 text-sm font-medium text-white disabled:bg-gray-300 disabled:text-gray-500"
-        disabled={isOffline}
-        onClick={() => {
-          if (onUse) onUse(supplier);
-        }}
-      >
-        Use
-      </button>
+      {onUse && (
+        <button
+          type="button"
+          className="mt-3 w-full rounded bg-blue-600 px-3 py-2 text-sm font-medium text-white disabled:bg-gray-300 disabled:text-gray-500"
+          disabled={isOffline}
+          onClick={() => onUse(supplier)}
+        >
+          Use
+        </button>
+      )}
     </div>
   );
 }
