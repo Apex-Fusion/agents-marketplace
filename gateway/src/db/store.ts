@@ -335,11 +335,12 @@ export class GatewayStore {
       @transcript_nonce, @transcript_ct, @transcript_tag, @agent_id
     )`);
     this.sGetSession = this.db.prepare("SELECT * FROM sessions WHERE id = @id");
+    // A closed session is billed: a turn that ends after the close cannot make it `invalid`, which the sweeper settles again.
     this.sSetSessionState = this.db.prepare(`UPDATE sessions SET state = @state, closed_at = @closed_at,
       transcript_nonce = CASE WHEN @state = 'open' THEN transcript_nonce ELSE NULL END,
       transcript_ct = CASE WHEN @state = 'open' THEN transcript_ct ELSE NULL END,
       transcript_tag = CASE WHEN @state = 'open' THEN transcript_tag ELSE NULL END
-      WHERE id = @id`);
+      WHERE id = @id AND (state = 'open' OR @state <> 'invalid')`);
     this.sListOpenSessions = this.db.prepare("SELECT * FROM sessions WHERE state = 'open'");
     this.sTouchSession = this.db.prepare("UPDATE sessions SET last_used_at = @last_used_at WHERE id = @id");
     this.sSetSessionHead = this.db.prepare(`UPDATE sessions SET head_response_id = @head_response_id,
