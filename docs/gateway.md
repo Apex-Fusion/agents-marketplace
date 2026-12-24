@@ -640,7 +640,8 @@ before rolling out this API change.
 ## Account operations
 
 - `POST /signup` creates a key and buyer deposit address.
-- `GET /account` reports available and locked balances, collateral health, spend, and recent usage.
+- `GET /account` reports available and locked balances, collateral health, spend, and recent usage. The locked balance is the payment
+  and both bonds of each escrow of the key that is still on chain.
 - `POST /account/withdraw` sends available funds to the requested address.
 - `GET /` serves the self-service key and account UI.
 
