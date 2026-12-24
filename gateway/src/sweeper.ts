@@ -21,15 +21,14 @@
  *     dropped, and a usage row recorded — abandoned demo sessions (nobody calls
  *     /close) settle and get billed through this path.
  *
- * Escrow↔session lineage: the indexer keeps one row per utxo_ref per state
- * (terminal spends update nothing), and the validator preserves posted_at
- * across states — so a session's lineage is "rows sharing the posted_at of the
- * session's original Open ref row".
+ * Escrow↔session lineage: a session stores the ref of its ORIGINAL Open output.
+ * The indexer's lineage of that ref names the output that holds the escrow now,
+ * or the transaction that ended the escrow.
  *
- * Because terminal spends never update indexer rows, every settled escrow
- * would be retried (one doomed chain query each) on every sweep forever. The
- * in-process `settledRefs` memory skips refs this process has already settled
- * or found spent; a restart just causes one harmless retry burst.
+ * The sweep asks the indexer only for the escrows that are still on chain. The
+ * in-process `settledRefs` memory leaves a ref alone for some minutes after this
+ * process settled it, until the indexer has followed the spend. A ref that the
+ * indexer still lists then is handled again: a rollback can undo a settle.
  *
  * Ticket mode (config.chatSettleMode === "ticket"): session escrows are never
  * Claimed — they sit Open until reclaimed here after deliver_by. Reclaiming
@@ -66,7 +65,8 @@ import type { GatewayDeps } from "./deps.js";
 import type { SessionRow } from "./db/store.js";
 import type { KeyContext } from "./sdk/registry.js";
 import {
-  fetchEscrows, acceptAndConfirm, reclaimAndConfirm, refundRevokedAndConfirm, type EscrowRow,
+  fetchUnspentEscrows, fetchEscrowLineage, isRefundTerminal, acceptAndConfirm, reclaimAndConfirm, refundRevokedAndConfirm,
+  type EscrowLineage, type EscrowRow,
 } from "./onchain/settle.js";
 import { chainRecordLookup, refundRevokedApplies } from "./onchain/records.js";
 import { parseRef } from "./routing/selectSupplier.js";
@@ -88,24 +88,24 @@ const CHAT_RECLAIM_AFTER_MS = 35 * 60 * 1000;
 // deliver_by); attempting earlier is a guaranteed-doomed tx build.
 const DELIVER_BY_BUFFER_MS = 60_000;
 
-/** Refs this process already settled (Accepted/Reclaimed) or found spent.
- * The indexer never updates terminal rows, so without this every historical
- * escrow is retried each sweep. Bounded FIFO; restart = one retry burst. */
-const settledRefs = new Set<string>();
-const SETTLED_REFS_MAX = 5_000;
-/** Submitted new escrows without a kept receipt that this process has logged once. */
+/** When this process settled (Accepted/Reclaimed) a ref, refused its Accept or
+ * found it spent. runSweepOnce skips the ref for SETTLED_HOLD_MS. */
+const settledRefs = new Map<string, number>();
+const SETTLED_HOLD_MS = 3 * 60 * 1000;
+/** Submitted new escrows without a kept receipt that this process has logged once. Bounded FIFO. */
 const unheldRefs = new Set<string>();
+const UNHELD_REFS_MAX = 5_000;
 
-function remember(refs: Set<string>, ref: string): void {
-  refs.add(ref);
-  if (refs.size > SETTLED_REFS_MAX) {
-    const first = refs.values().next().value;
-    if (first !== undefined) refs.delete(first);
+function rememberUnheld(ref: string): void {
+  unheldRefs.add(ref);
+  if (unheldRefs.size > UNHELD_REFS_MAX) {
+    const first = unheldRefs.values().next().value;
+    if (first !== undefined) unheldRefs.delete(first);
   }
 }
 
 function markSettled(ref: string): void {
-  remember(settledRefs, ref);
+  settledRefs.set(ref, Date.now());
 }
 
 function log(msg: string): void {
@@ -142,19 +142,42 @@ function closeSessionRow(
   log(`closed abandoned session ${session.id} (${outcome.status})`);
 }
 
+/** A live ticket session goes on after its escrow went back to the buyer — by
+ * design. Only the idle janitor / close paths end it. */
+function outlivesRefund(deps: GatewayDeps, row: EscrowRow, session: SessionRow): boolean {
+  return deps.config.chatSettleMode === "ticket" && row.state === "Open" && session.state === "open";
+}
+
 /** The escrow went back to the buyer (Reclaim or RefundRevoked): the session
  * never settled, so it records no cost. */
 function closeRefundedSession(deps: GatewayDeps, row: EscrowRow, session: SessionRow): void {
-  const ticketOpen = deps.config.chatSettleMode === "ticket" &&
-    row.state === "Open" && session.state === "open";
-  if (ticketOpen) {
-    // Ticket escrow returned out from under a LIVE session — by design.
-    // Keep the session row + mirror; only the idle janitor / close paths end
-    // ticket sessions.
+  if (outlivesRefund(deps, row, session)) {
     log(`ticket mode: escrow returned to the buyer, session ${session.id} stays open`);
   } else {
     closeSessionRow(deps, session, { status: "reclaimed", costLovelace: null });
   }
+}
+
+/** The ref of the output that holds the session's escrow now. null when the
+ * escrow ended elsewhere, which closes the session, and when the indexer gives
+ * no lineage, which leaves the session to the next sweep. */
+async function currentEscrowRef(deps: GatewayDeps, session: SessionRow): Promise<string | null> {
+  let lineage: EscrowLineage | null;
+  try {
+    lineage = await fetchEscrowLineage(deps.config.indexerUrl, session.escrow_ref, deps.fetchFn);
+  } catch (err) {
+    log(`no escrow lineage for session ${session.id}: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+  const last = lineage?.rows.at(-1);
+  if (!lineage || !last) return null;
+  if (lineage.terminal === null) return last.utxo_ref;
+  if (!isRefundTerminal(lineage.terminal.type)) {
+    closeSessionRow(deps, session, { status: "completed", costLovelace: session.price_lovelace });
+  } else if (!outlivesRefund(deps, last, session)) {
+    closeSessionRow(deps, session, { status: "reclaimed", costLovelace: null });
+  }
+  return null;
 }
 
 /** RefundRevoked for the live new escrow `datumHex` when its agent's record
@@ -202,22 +225,21 @@ export async function runSweepOnce(
   const now = Date.now();
   deps.store.deleteExpiredResponses(now);
   deps.store.deleteEscrowReceiptsBefore(now - RECEIPT_RETENTION_MS);
+  for (const [ref, at] of settledRefs) if (now - at >= SETTLED_HOLD_MS) settledRefs.delete(ref);
   for (const keyRow of deps.store.listKeys()) {
     if (protection.protectedKeys.has(keyRow.id)) continue;
     let rows: EscrowRow[];
     try {
-      rows = await fetchEscrows(deps.config.indexerUrl, keyRow.wallet_pkh, deps.fetchFn);
+      rows = await fetchUnspentEscrows(deps.config.indexerUrl, keyRow.wallet_pkh, deps.fetchFn);
     } catch (err) {
       log(`indexer error for ${keyRow.key_prefix}: ${err instanceof Error ? err.message : String(err)}`);
       continue;
     }
 
-    // Lineage-match open sessions: the session stores its ORIGINAL Open ref;
-    // rows sharing that row's posted_at are the same escrow in later states.
-    const sessionByPostedAt = new Map<number, SessionRow>();
+    const sessionByRef = new Map<string, SessionRow>();
     for (const session of deps.store.listRecoverableSessionsByKey(keyRow.id)) {
-      const origin = rows.find((r) => r.utxo_ref === session.escrow_ref);
-      if (origin) sessionByPostedAt.set(origin.posted_at, session);
+      const current = await currentEscrowRef(deps, session);
+      if (current !== null) sessionByRef.set(current, session);
     }
 
     const ctx = deps.registry.getContext(keyRow);
@@ -229,7 +251,7 @@ export async function runSweepOnce(
       if (protection.protectedRefs.has(row.utxo_ref)) continue;
       const ageMs = now - (row.posted_at ?? 0);
       if (ageMs < MIN_AGE_MS) continue;
-      const chatSession = sessionByPostedAt.get(row.posted_at);
+      const chatSession = sessionByRef.get(row.utxo_ref);
 
       try {
         if (row.state === "Submitted") {
@@ -262,7 +284,7 @@ export async function runSweepOnce(
           }
           if (refusal === "receipt_not_held") {
             if (!unheldRefs.has(row.utxo_ref)) {
-              remember(unheldRefs, row.utxo_ref);
+              rememberUnheld(row.utxo_ref);
               log(`no Accept for Submitted escrow ${row.utxo_ref}: the gateway keeps no receipt to check its agent`);
             }
             continue;
