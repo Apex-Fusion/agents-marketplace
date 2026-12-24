@@ -298,7 +298,7 @@ GET /capabilities
 GET /capabilities/{id}/suppliers
 GET /stats
 GET /escrows/{ref}
-GET /escrows?buyer={pkh}|supplier={pkh}
+GET /escrows?buyer={pkh}|supplier={pkh}[&unspent=1]
 GET /events?stream=1
 GET /health
 ```

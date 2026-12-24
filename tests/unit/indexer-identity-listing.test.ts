@@ -367,6 +367,26 @@ describe("ChainSyncWorker + SqliteCache — new escrows", () => {
     w.cache.close();
   });
 
+  it("?unspent=1 lists only the escrows that are still on chain, and a rollback of the spend brings its escrow back", async () => {
+    const w = await escrowWorld();
+    const app = createApp({ cache: w.cache, worker: w.worker } as IndexerDeps);
+    const refs = async (query: string): Promise<string[]> =>
+      (await request(app).get(`/escrows?${query}`)).body.map((e: { utxo_ref: string }) => e.utxo_ref);
+    const parties = [`buyer=${INDEXER_BUYER_PKH}`, `supplier=${INDEXER_SUPPLIER_PKH}`];
+    const claimTx = "5f".repeat(32);
+    w.source.pushEvent(block(510, [buildIdentityEscrowSpendTx({
+      txId: claimTx, spentRef: { txId: ESCROW_TX, index: 0 }, redeemer: "Claim", continuing: { state: "Claimed" },
+    })]));
+
+    for (const party of parties) {
+      expect(await refs(party)).toEqual([`${claimTx}#0`, `${ESCROW_TX}#0`]);
+      expect(await refs(`${party}&unspent=1`)).toEqual([`${claimTx}#0`]);
+    }
+    w.source.pushEvent({ kind: "rollback", point: { slot: 505, id: "abc" } });
+    for (const party of parties) expect(await refs(`${party}&unspent=1`)).toEqual([`${ESCROW_TX}#0`]);
+    w.cache.close();
+  });
+
   it("an escrow above the value cap is not routable and not in the supplier list, but the buyer still sees it", async () => {
     const w = await escrowWorld();
     w.source.pushEvent(block(550, [buildIdentityPostEscrowTx({ txId: "5e".repeat(32), datum: { paymentLovelace: CAP } })]));
