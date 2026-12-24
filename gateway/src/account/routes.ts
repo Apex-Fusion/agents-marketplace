@@ -16,29 +16,8 @@ import { seal } from "../crypto/seal.js";
 import { hashApiKey, requireKey } from "../middleware/apiKeyAuth.js";
 import { asyncHandler } from "../middleware/http.js";
 import { totalLovelace, hasCollateral } from "../onchain/preflight.js";
+import { fetchUnspentEscrows } from "../onchain/settle.js";
 import { badRequest, forbidden, GatewayError, unauthorized } from "../openai/errors.js";
-
-const ACTIVE_ESCROW_STATES = new Set(["Open", "Claimed", "Submitted"]);
-
-/** Bound on per-request escrow liveness lookups; rows past the cap count as
- * locked unverified (a key with this many active escrows has bigger problems). */
-const LIVENESS_CHECK_CAP = 32;
-
-/** True when the escrow UTxO behind an indexer row is still unspent. The
- * indexer never updates rows on terminal spends (Accept/Reclaim/Release
- * consume the escrow without a new escrow output), so "active" rows can be
- * long spent. Unparseable refs and failed lookups count as live so errors
- * inflate the locked figure rather than hide funds. */
-async function escrowUtxoIsLive(deps: GatewayDeps, utxoRef: string): Promise<boolean> {
-  const m = /^([0-9a-fA-F]{64})#(\d+)$/.exec(utxoRef);
-  if (!m) return true;
-  try {
-    const utxo = await deps.chain.queryUtxo({ txHash: m[1], index: Number(m[2]) });
-    return utxo !== null;
-  } catch {
-    return true;
-  }
-}
 
 function ap3x(lovelace: bigint): string {
   return (Number(lovelace) / 1e6).toFixed(2);
@@ -134,25 +113,11 @@ export function makeAccountHandler(deps: GatewayDeps) {
 
     let lockedInEscrow = 0n;
     try {
-      const r = await deps.fetchFn(`${deps.config.indexerUrl}/escrows?buyer=${keyRow.wallet_pkh}`);
-      if (r.ok) {
-        const rows = (await r.json()) as Array<Record<string, unknown>>;
-        if (Array.isArray(rows)) {
-          const active = rows.filter((row) => ACTIVE_ESCROW_STATES.has(String(row.state)));
-          const liveness = await Promise.all(
-            active.map((row, i) =>
-              i < LIVENESS_CHECK_CAP ? escrowUtxoIsLive(deps, String(row.utxo_ref ?? "")) : Promise.resolve(true),
-            ),
-          );
-          for (let i = 0; i < active.length; i++) {
-            if (!liveness[i]) continue;
-            const row = active[i];
-            lockedInEscrow +=
-              BigInt(String(row.payment_lovelace ?? "0")) +
-              BigInt(String(row.buyer_bond_lovelace ?? "0")) +
-              BigInt(String(row.supplier_bond_lovelace ?? "0"));
-          }
-        }
+      for (const row of await fetchUnspentEscrows(deps.config.indexerUrl, keyRow.wallet_pkh, deps.fetchFn)) {
+        lockedInEscrow +=
+          BigInt(row.payment_lovelace ?? "0") +
+          BigInt(row.buyer_bond_lovelace ?? "0") +
+          BigInt(row.supplier_bond_lovelace ?? "0");
       }
     } catch {
       /* best-effort; report 0 locked on indexer hiccup */
