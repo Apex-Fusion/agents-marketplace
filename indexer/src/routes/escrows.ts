@@ -6,6 +6,8 @@
  *   is AcceptEscrow, ReclaimEscrow, ReleaseEscrow or RefundRevokedEscrow.
  * GET /escrows?buyer=PKH  — list escrows by buyer_pkh.
  * GET /escrows?supplier=PKH — list the routable escrows of supplier_pkh.
+ * &unspent=1 on either list — only the escrows that are still on chain. Without
+ *   it, the list has one row for each state that each escrow passed through.
  *
  * Each view has the layout ("legacy" | "identity"), agent_id (64 lowercase hex,
  * or null for a legacy escrow), refund ({ address, datum } or null: payouts go
@@ -103,9 +105,10 @@ export function escrowsRouter(deps: EscrowsDeps): Router {
       res.status(400).json({ error: "must provide ?buyer=<pkh> or ?supplier=<pkh>" });
       return;
     }
+    const unspentOnly = req.query.unspent === "1";
     const rows: EscrowRow[] = buyer
-      ? deps.cache.listEscrowsByBuyer(buyer)
-      : deps.cache.listEscrowsBySupplier(supplier!).filter(routable);
+      ? deps.cache.listEscrowsByBuyer(buyer, unspentOnly)
+      : deps.cache.listEscrowsBySupplier(supplier!, unspentOnly).filter(routable);
     res.status(200).json(rows.map(shapeEscrow));
   });
 

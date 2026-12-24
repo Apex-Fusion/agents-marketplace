@@ -701,16 +701,26 @@ export class SqliteCache {
     return row ?? null;
   }
 
-  listEscrowsByBuyer(buyerPkh: string): EscrowRow[] {
-    return this.db.prepare(
-      `SELECT * FROM escrows WHERE buyer_pkh = ? ORDER BY created_slot DESC`
-    ).all(buyerPkh) as EscrowRow[];
+  /**
+   * The escrow rows of a buyer key, newest first: one row for each state that
+   * an escrow passed through. With `unspentOnly`, only the rows whose output is
+   * still on chain.
+   */
+  listEscrowsByBuyer(buyerPkh: string, unspentOnly = false): EscrowRow[] {
+    return this.listEscrows("buyer_pkh", buyerPkh, unspentOnly);
   }
 
-  listEscrowsBySupplier(supplierPkh: string): EscrowRow[] {
+  /** The escrow rows of a supplier key, in the same order and with the same option as listEscrowsByBuyer. */
+  listEscrowsBySupplier(supplierPkh: string, unspentOnly = false): EscrowRow[] {
+    return this.listEscrows("supplier_pkh", supplierPkh, unspentOnly);
+  }
+
+  private listEscrows(party: "buyer_pkh" | "supplier_pkh", pkh: string, unspentOnly: boolean): EscrowRow[] {
     return this.db.prepare(
-      `SELECT * FROM escrows WHERE supplier_pkh = ? ORDER BY created_slot DESC`
-    ).all(supplierPkh) as EscrowRow[];
+      `SELECT e.* FROM escrows e
+       ${unspentOnly ? "JOIN utxos u ON u.ref = e.utxo_ref AND u.spent_slot IS NULL" : ""}
+       WHERE e.${party} = ? ORDER BY e.created_slot DESC`
+    ).all(pkh) as EscrowRow[];
   }
 
   /** The first rows (state Open) of the identity-layout escrows of `agentId`, newest first. */
