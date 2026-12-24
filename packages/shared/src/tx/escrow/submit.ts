@@ -93,9 +93,9 @@ export async function buildSubmitTx(
 
   // 4. Tip must be before deliver_by; validity upper-bound used as submit stamp.
   // Live backend uses real POSIX ms; mock backend keeps the slot*1000 convention.
-  const tipSlot = await chain.tip();
   const isLive = detectCborBackend(chain) === "live";
-  const tipMs = isLive ? Date.now() : mockSlotToWallclockMs(tipSlot);
+  // The live backend takes its time from the clock, so it does not ask the node for the tip.
+  const tipMs = isLive ? Date.now() : mockSlotToWallclockMs(await chain.tip());
   if (tipMs >= datum.deliver_by) {
     throw new TxConstructionError(
       "submit after deliver_by",

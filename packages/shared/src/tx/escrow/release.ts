@@ -70,9 +70,9 @@ export async function buildReleaseTx(
 
   // 4. Tip must be at or past submitted_at + ACCEPT_WINDOW.
   // Live backend uses real POSIX ms; mock backend keeps slot*1000.
-  const tipSlot = await chain.tip();
   const isLive = detectCborBackend(chain) === "live";
-  const tipMs = isLive ? Date.now() : mockSlotToWallclockMs(tipSlot);
+  // The live backend takes its time from the clock, so it does not ask the node for the tip.
+  const tipMs = isLive ? Date.now() : mockSlotToWallclockMs(await chain.tip());
   const threshold = datum.submitted_at + ACCEPT_WINDOW_MS;
   if (tipMs < threshold) {
     throw new TxConstructionError(

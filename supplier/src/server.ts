@@ -475,11 +475,11 @@ function makeChatHandler(deps: ResolvedDeps) {
       }
 
       // ── 7. Deadline ──────────────────────────────────────────────────
-      const tipSlot = await deps.chain.tip();
       const isLive = detectCborBackend(deps.chain) === "live";
+      // The live backend takes its time from the clock, so it does not ask the node for the tip.
       const nowMs = isLive
         ? Date.now()
-        : Math.max(mockSlotToWallclockMs(tipSlot), escrowDatum.posted_at);
+        : Math.max(mockSlotToWallclockMs(await deps.chain.tip()), escrowDatum.posted_at);
       if (nowMs >= escrowDatum.deliver_by) {
         return jsonError(res, 408, "past_deliver_by",
           `now ${nowMs} >= deliver_by ${escrowDatum.deliver_by}`);
@@ -824,11 +824,11 @@ function makeTtsHandler(deps: ResolvedDeps) {
       }
 
       // ── 7. Deadline ─────────────────────────────────────────────────
-      const tipSlot = await deps.chain.tip();
       const isLive = detectCborBackend(deps.chain) === "live";
+      // The live backend takes its time from the clock, so it does not ask the node for the tip.
       const nowMs = isLive
         ? Date.now()
-        : Math.max(mockSlotToWallclockMs(tipSlot), escrowDatum.posted_at);
+        : Math.max(mockSlotToWallclockMs(await deps.chain.tip()), escrowDatum.posted_at);
       if (nowMs >= escrowDatum.deliver_by) {
         return jsonError(res, 408, "past_deliver_by",
           `now ${nowMs} >= deliver_by ${escrowDatum.deliver_by}`);
@@ -1080,11 +1080,11 @@ function makeOcrHandler(deps: ResolvedDeps) {
       }
 
       // ── 7. Deadline ─────────────────────────────────────────────────
-      const tipSlot = await deps.chain.tip();
       const isLive = detectCborBackend(deps.chain) === "live";
+      // The live backend takes its time from the clock, so it does not ask the node for the tip.
       const nowMs = isLive
         ? Date.now()
-        : Math.max(mockSlotToWallclockMs(tipSlot), escrowDatum.posted_at);
+        : Math.max(mockSlotToWallclockMs(await deps.chain.tip()), escrowDatum.posted_at);
       if (nowMs >= escrowDatum.deliver_by) {
         return jsonError(res, 408, "past_deliver_by",
           `now ${nowMs} >= deliver_by ${escrowDatum.deliver_by}`);
@@ -1398,11 +1398,11 @@ function makeChatSessionHandlers(deps: ResolvedDeps) {
       }
 
       // ── 7. Deadline ──────────────────────────────────────────────────
-      const tipSlot = await deps.chain.tip();
       const isLive = detectCborBackend(deps.chain) === "live";
+      // The live backend takes its time from the clock, so it does not ask the node for the tip.
       const nowMs = isLive
         ? Date.now()
-        : Math.max(mockSlotToWallclockMs(tipSlot), escrowDatum.posted_at);
+        : Math.max(mockSlotToWallclockMs(await deps.chain.tip()), escrowDatum.posted_at);
       if (nowMs >= escrowDatum.deliver_by) {
         return jsonError(res, 408, "past_deliver_by", `now ${nowMs} >= deliver_by ${escrowDatum.deliver_by}`);
       }

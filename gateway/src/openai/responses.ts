@@ -18,7 +18,7 @@ import type { ApiKeyRow, GatewayStore, StoredResponseRow } from "../db/store.js"
 import type { KeyContext } from "../sdk/registry.js";
 import { requireKey } from "../middleware/apiKeyAuth.js";
 import { asyncHandler, requestAbortSignal } from "../middleware/http.js";
-import { selectCandidates, type SupplierCandidate } from "../routing/selectSupplier.js";
+import { selectCandidatesShared, type SupplierCandidate } from "../routing/selectSupplier.js";
 import { newAdvertsOnly } from "../routing/escrowSwitch.js";
 import { preflight } from "../onchain/preflight.js";
 import { resolveSubmittedRef, acceptAndConfirm } from "../onchain/settle.js";
@@ -264,11 +264,12 @@ async function runOneShot(
   let committed = false;
   while (!posted) {
     const candidate = await reserveOneShotSupplier(deps, responseId, async (admissionSignal) => {
-      const candidates = await selectCandidates({
+      // Jobs of this gateway that wait for the same model share one running selection (selectCandidatesShared).
+      const candidates = await selectCandidatesShared(deps, {
         indexerUrl: deps.config.indexerUrl, model: parsed.model, capabilityId: CAPABILITY,
         supplierPkh: parsed.supplierPkh, preferredSupplierPkh: deps.config.preferredSupplierPkh,
-        fetchFn: deps.fetchFn, signal: admissionSignal, newAdvertsOnly: await newAdvertsOnly(deps),
-      });
+        fetchFn: deps.fetchFn, newAdvertsOnly: await newAdvertsOnly(deps),
+      }, admissionSignal);
       const eligible = candidates.filter((item) => !excluded.has(item.supplierPkh));
       if (eligible.length === 0 && lastError) throw lastError;
       return eligible;
@@ -379,7 +380,10 @@ async function runOneShot(
     id: responseId, keyId: keyRow.id, model: parsed.model, supplierPkh: used.supplierPkh,
     escrowRef: originalRef, costLovelace: used.priceLovelace, usage, status: "completed",
   });
-  await ctx.mutex.run(() => ensureWalletHealthy(ctx.chain, ctx.walletKey), "response-wallet-health", 0)
+  // The request is settled: it does not wait for the wallet re-shape. The re-shape takes the wallet lock in its turn, behind the
+  // transactions of the other jobs of this key, and a wait here would hold the answer, the supplier reservation and the job slot
+  // for that time. It is best-effort, and the wallet health ticker runs it again.
+  void ctx.mutex.run(() => ensureWalletHealthy(ctx.chain, ctx.walletKey), "response-wallet-health", 0)
     .catch((error) => console.error("[gateway] wallet-health after response:", error instanceof Error ? error.message : error));
   if (onStreamEvent) {
     for (const event of responseEvents(response).slice(2)) onStreamEvent(event);

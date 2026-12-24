@@ -79,9 +79,9 @@ export async function buildClaimTx(
   // On the live backend, the deadline is measured in real POSIX ms (Date.now())
   // because the lucid validity-range will be emitted in real time. On the mock
   // backend, we keep the existing slot*1000 convention.
-  const tipSlot = await chain.tip();
   const isLive = detectCborBackend(chain) === "live";
-  const tipMs = isLive ? Date.now() : mockSlotToWallclockMs(tipSlot);
+  // The live backend takes its time from the clock, so it does not ask the node for the tip.
+  const tipMs = isLive ? Date.now() : mockSlotToWallclockMs(await chain.tip());
   if (tipMs >= datum.deliver_by) {
     throw new TxConstructionError(
       "claim after deliver_by",

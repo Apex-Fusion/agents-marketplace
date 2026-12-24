@@ -156,9 +156,9 @@ export async function postEscrowFromAdvert(args: PostFromAdvertArgs): Promise<Po
   // Time source depends on backend:
   //   - live  → Date.now() (real POSIX ms; lucid emits real validity ranges)
   //   - mock  → mockSlotToWallclockMs(tipSlot) (synthetic slot * 1000 convention)
-  const tipSlot = await chain.tip();
   const isLive = detectCborBackend(chain) === "live";
-  const postedAt = isLive ? Date.now() : mockSlotToWallclockMs(tipSlot);
+  // The live backend takes its time from the clock, so it does not ask the node for the tip.
+  const postedAt = isLive ? Date.now() : mockSlotToWallclockMs(await chain.tip());
   const deliverBy = postedAt + advertDatum.max_processing_ms + NETWORK_BUFFER_MS;
 
   const requestSpecHash = nodeCrypto.createHash("sha256").update(canonicalize({

@@ -480,6 +480,8 @@ Cached availability alone does not grant a reservation.
 The wallet lock covers each transaction through confirmation.
 Inference and receipt verification run outside that lock.
 Withdrawals, settlement, recovery, and wallet maintenance use the same lock.
+The answer of a one-shot job does not wait for the wallet maintenance that follows its settlement.
+That maintenance takes the lock in its turn, and the wallet health tick runs it again.
 A caller timeout does not release a transaction that is still running.
 
 | Setting | Default | Meaning |
@@ -491,6 +493,7 @@ A caller timeout does not release a transaction that is still running.
 | `WALLET_CONFIRM_POLL_INTERVAL_MS` | `1000` | Wait between two checks for a submitted wallet transaction |
 
 Queued jobs hold no supplier and spend no funds.
+Queued jobs that ask for the same model share one running supplier lookup; no answer of a lookup is kept.
 A full queue returns HTTP 429 with `concurrency_queue_full`.
 An admission timeout returns HTTP 503 with `supplier_capacity_timeout`.
 Both responses include `Retry-After: 1`.
@@ -552,6 +555,10 @@ session lifecycle API.
 Responses can reuse an active managed session with `previous_response_id`.
 Chat Completions sends full message history and opens a new managed session
 for that request. It does not use heuristic prefix matching.
+
+To open a session, the gateway first selects the suppliers and reads their capability, and then takes the wallet lock for the balance check and the escrow.
+A slow indexer or a slow supplier does not hold the wallet of the key.
+A lookup that does not end in 180 s returns HTTP 503 with `supplier_lookup_timeout`, and no payment has started.
 
 Settlement follows `CHAT_SETTLE_MODE`. Full mode uses Claim and Submit, with
 gateway settlement and recovery handling the Submitted escrow. Ticket mode
