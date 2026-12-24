@@ -789,7 +789,7 @@ describe("gateway demo Responses", () => {
     expect(deps.store.getSession(session.id)?.state).toBe("closed");
     release(supplierStream(textResponse("unseen")));
     expect((await pending).status).toBe(500);
-    expect(deps.store.getSession(session.id)?.state).toBe("invalid");
+    expect(deps.store.getSession(session.id)?.state).toBe("closed"); // not recoverable: the close has billed it
     deps.fetchFn = script.fetchFn;
     const recovered = await request(app).post("/openai/v1/responses")
       .set("authorization", `Bearer ${rawKey}`)
