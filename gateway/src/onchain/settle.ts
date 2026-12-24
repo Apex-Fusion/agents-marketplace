@@ -109,12 +109,13 @@ export interface EscrowLineage {
   terminal: { type: EscrowTerminalType; tx_hash: string } | null;
 }
 
-export async function fetchEscrows(
+/** The escrows of a buyer key that are still on chain. An indexer that does not know `unspent` lists the spent ones too. */
+export async function fetchUnspentEscrows(
   indexerUrl: string,
   buyerPkh: string,
   fetchFn: typeof globalThis.fetch,
 ): Promise<EscrowRow[]> {
-  const res = await fetchFn(`${indexerUrl}/escrows?buyer=${buyerPkh}`);
+  const res = await fetchFn(`${indexerUrl}/escrows?buyer=${buyerPkh}&unspent=1`);
   if (!res.ok) throw new Error(`indexer /escrows returned ${res.status}`);
   const body = (await res.json()) as unknown;
   if (!Array.isArray(body)) throw new Error("indexer /escrows did not return an array");

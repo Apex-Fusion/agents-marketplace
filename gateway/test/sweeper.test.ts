@@ -5,8 +5,13 @@
  * session row or drop its transcript mirror (the conversation continues on a
  * spent ticket). Full mode keeps close-on-reclaim. Claimed rows close even
  * under ticket config (they can only come from full-mode suppliers). The
- * settled-refs memory prevents re-attempting refs already settled, and the
- * deliver_by gate skips reclaims the validator would reject.
+ * settled-refs memory leaves a ref that was settled alone until the indexer has
+ * had time to follow the spend, and the deliver_by gate skips reclaims the
+ * validator would reject.
+ *
+ * Escrows that moved on or ended: the sweep reads only the escrows that are
+ * still on chain, and the lineage of a session's Open ref names its escrow now
+ * or what ended it.
  *
  * New escrows (Part 2 §6.1, §9.6): RefundRevoked when the agent's record
  * allows it, Accept and Reclaim otherwise, one read of the identity address
@@ -43,7 +48,7 @@ import { hashApiKey } from "../src/middleware/apiKeyAuth.js";
 import { runSweepOnce } from "../src/sweeper.js";
 import { transcripts } from "../src/openai/transcripts.js";
 import type { GatewayDeps } from "../src/deps.js";
-import type { EscrowRow } from "../src/onchain/settle.js";
+import type { EscrowRow, EscrowTerminalType } from "../src/onchain/settle.js";
 import { keepReceipt } from "../src/onchain/receipts.js";
 import { TEST_IDENTITY_HASH, testIdentityBlueprint } from "../../tests/fixtures/identity-builders/blueprint.js";
 import { agentRecord, recordUtxo, testWallet, tombstone } from "../../tests/fixtures/identity-builders/world.js";
@@ -74,6 +79,13 @@ function makeSweepDeps(opts: {
   const fetchFn = (async (url: unknown, init?: RequestInit) => {
     const answer = opts.fetch?.(String(url), init);
     if (answer) return answer;
+    const lineage = /\/escrows\/([^/]+)\/lineage$/.exec(String(url));
+    if (lineage) {
+      const ref = decodeURIComponent(lineage[1]!);
+      const row = opts.escrows.find((escrow) => escrow.utxo_ref === ref);
+      if (!row) return new Response("{}", { status: 404 });
+      return new Response(JSON.stringify({ original_ref: ref, rows: [{ ...row, spent_tx: null }], terminal: null }), { status: 200 });
+    }
     if (String(url).includes("/escrows")) return new Response(JSON.stringify(opts.escrows), { status: 200 });
     return new Response("[]", { status: 200 });
   }) as unknown as typeof globalThis.fetch;
@@ -211,6 +223,89 @@ describe("sweeper — reclaim gating + settled-refs memory", () => {
     await runSweepOnce(deps, settle);
 
     expect(settle.reclaim).toHaveBeenCalledTimes(1);
+  });
+
+  it("settles a ref again when the indexer still lists it minutes later: a rollback undid the settle", async () => {
+    const row = openRow("0", { utxo_ref: `${randomBytes(32).toString("hex")}#0` });
+    const { deps } = makeSweepDeps({ chatSettleMode: "full", escrows: [row] });
+    const settle = settleOk();
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+    try {
+      await runSweepOnce(deps, settle);
+      vi.setSystemTime(start + 60_000);
+      await runSweepOnce(deps, settle);
+      expect(settle.reclaim).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(start + 4 * 60_000);
+      await runSweepOnce(deps, settle);
+      expect(settle.reclaim).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("sweeper — escrows that moved on or ended", () => {
+  const freshRef = (): string => `${randomBytes(32).toString("hex")}#0`;
+
+  /** An indexer that knows one escrow: posted at `origin`, now at `last`, or ended by `terminal`. Without `unspent=1` it lists every row. */
+  function indexerWith(origin: string, last: EscrowRow, terminal: EscrowTerminalType | null) {
+    const spentTx = "5e".repeat(32);
+    const rows = last.utxo_ref === origin ? [last] : [openRow("0", { utxo_ref: origin }), last];
+    return (url: string): Response | undefined => {
+      const { pathname, searchParams } = new URL(url);
+      if (pathname === `/escrows/${encodeURIComponent(origin)}/lineage`) {
+        return new Response(JSON.stringify({
+          original_ref: origin,
+          rows: rows.map((row) => ({ ...row, spent_tx: row === last && terminal === null ? null : spentTx })),
+          terminal: terminal === null ? null : { type: terminal, tx_hash: spentTx },
+        }), { status: 200 });
+      }
+      if (pathname !== "/escrows") return undefined;
+      const unspent = terminal === null ? [last] : [];
+      return new Response(JSON.stringify(searchParams.get("unspent") === "1" ? unspent : rows), { status: 200 });
+    };
+  }
+
+  it("reclaims the Claimed output of a session that stores the Open ref, and closes the session", async () => {
+    const origin = freshRef();
+    const claimed = openRow("0", { utxo_ref: freshRef(), state: "Claimed" });
+    const { deps, keyRow } = makeSweepDeps({ chatSettleMode: "full", escrows: [], fetch: indexerWith(origin, claimed, null) });
+    const sessionId = insertOpenSession(deps, keyRow.id, origin);
+    const settle = settleOk();
+
+    await runSweepOnce(deps, settle);
+
+    const refs = (settle.reclaim as unknown as Mock).mock.calls.map(([, , ref]) => `${ref.txHash}#${ref.index}`);
+    expect(refs).toEqual([claimed.utxo_ref]);
+    expect(deps.store.getSession(sessionId)!.state).toBe("closed");
+    expect(deps.store.listUsage(keyRow.id, 10)).toMatchObject([{ status: "reclaimed", cost_lovelace: null }]);
+  });
+
+  it.each([
+    ["AcceptEscrow", "Submitted", "full", "open", "closed", [{ status: "completed", cost_lovelace: "200000" }]],
+    ["ReleaseEscrow", "Submitted", "full", "open", "closed", [{ status: "completed", cost_lovelace: "200000" }]],
+    ["ReclaimEscrow", "Claimed", "full", "open", "closed", [{ status: "reclaimed", cost_lovelace: null }]],
+    ["RefundRevokedEscrow", "Submitted", "full", "open", "closed", [{ status: "reclaimed", cost_lovelace: null }]],
+    ["ReclaimEscrow", "Open", "ticket", "open", "open", []],
+    ["ReclaimEscrow", "Open", "ticket", "invalid", "closed", [{ status: "reclaimed", cost_lovelace: null }]],
+  ] as const)("%s ended the %s escrow elsewhere (%s mode, session %s): the session is %s, and no sweep asks the chain", async (terminal, state, chatSettleMode, before, after, usage) => {
+    const origin = freshRef();
+    const last = openRow("0", { utxo_ref: state === "Open" ? origin : freshRef(), state });
+    const queryUtxo = vi.fn(async () => null);
+    const { deps, keyRow } = makeSweepDeps({
+      chatSettleMode, escrows: [], chain: { queryUtxo } as unknown as GatewayDeps["chain"], fetch: indexerWith(origin, last, terminal),
+    });
+    const sessionId = insertOpenSession(deps, keyRow.id, origin, { state: before });
+    const settle = settleOk();
+
+    await runSweepOnce(deps, settle);
+    await runSweepOnce(deps, settle);
+
+    expect(deps.store.getSession(sessionId)!.state).toBe(after);
+    expect(deps.store.listUsage(keyRow.id, 10)).toMatchObject(usage);
+    expect(queryUtxo).not.toHaveBeenCalled();
+    expect(settle.reclaim).not.toHaveBeenCalled();
   });
 });
 
